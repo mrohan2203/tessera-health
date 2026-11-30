@@ -113,7 +113,32 @@
     return out;
   }
 
+  /* ---------- Appearance: system, light or dark ----------
+     A per-device preference (no health data), applied to <html data-theme> before the app first paints.
+     "system" follows the device and changes with it, e.g. at sunset when the phone switches. */
+  const THEME_KEY = 'tessera-theme';
+  const themeMq = safe(() => matchMedia('(prefers-color-scheme: dark)'), null);
+  const theme = {
+    get: () => safe(() => { const v = localStorage.getItem(THEME_KEY); return v === 'light' || v === 'dark' ? v : 'system'; }, 'system'),
+    effective: () => { const t = theme.get(); return t === 'system' ? (themeMq && themeMq.matches ? 'dark' : 'light') : t; },
+    apply: () => {
+      const t = theme.get(), root = document.documentElement;
+      if (t === 'system') delete root.dataset.theme; else root.dataset.theme = t;
+      let m = document.querySelector('meta[name="theme-color"]');
+      if (!m) { m = document.createElement('meta'); m.name = 'theme-color'; document.head.appendChild(m); }
+      m.content = theme.effective() === 'dark' ? '#0a1518' : '#eaf1f1'; // browser bar colour on phones; native controls follow color-scheme in the stylesheet
+    },
+    set: (t) => {
+      safe(() => (t === 'system' ? localStorage.removeItem(THEME_KEY) : localStorage.setItem(THEME_KEY, t)));
+      const root = document.documentElement; root.classList.add('theme-fade'); // a short cross-fade, only while switching
+      theme.apply(); clearTimeout(theme._t); theme._t = setTimeout(() => root.classList.remove('theme-fade'), 320);
+    },
+  };
+  theme.apply();
+  if (themeMq && themeMq.addEventListener) themeMq.addEventListener('change', () => { theme.apply(); window.dispatchEvent(new Event('tessera-theme')); });
+
   window.TesseraStore = {
+    theme,
     get info() { return adapter.info; }, notice, live: adapter.info.mode === 'live', apiBase: adapter.apiBase || '',
     api: (m, p, b) => (adapter.api ? adapter.api(m, p, b) : Promise.reject(new Error('demo mode has no API'))),
     pendingSignOut: adapter.pendingSignOut || { get: () => false, set: () => {} },

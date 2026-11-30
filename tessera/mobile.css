@@ -106,7 +106,7 @@ html.m .m-sheet-back.open{background:#0008}
 .m-me{display:flex;align-items:center;gap:12px;padding:4px 2px 12px}
 .m-me > div{flex:1;min-width:0;display:flex;flex-direction:column}
 .m-me small{color:var(--muted);font-size:13px}
-.m-me .usertile{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;font-weight:700;color:#fff;background:var(--t2)}
+.m-me .usertile{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;font-weight:700;color:#fff}
 .m-me .m-icon{color:var(--muted);background:var(--surface)}
 .m-chip{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:0 2px 6px;font-size:12.5px}
 .m-sheet h4{margin:14px 6px 6px;font-size:11.5px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;color:var(--muted)}
@@ -206,3 +206,12 @@ html.m .m-bento .tile:first-child{grid-column:span 2;min-height:118px;background
 html.m .m-bento .tile:first-child b{font-size:44px}
 html.m .m-bento .tile.crit{grid-column:span 2}
 html.m .m-bento .tile b{font-size:34px}
+
+/* ---- Appearance (light and dark), phone layout: after the rules above so these win ---- */
+
+.m-tabs > [aria-current="page"],.m-group a[aria-current="page"],.m-gi,.m-group .count,.m-need-go{color:var(--tx-accent)}   /* teal as text: deep in light, bright in dark */
+.m-badge.crit,.m-dot{background:var(--nbadge);color:#fff}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]) :is(.m-badge.crit,.m-dot){color:#1b0503}}
+:root[data-theme="dark"] :is(.m-badge.crit,.m-dot){color:#1b0503}
+.m-badge{background:var(--t1)}
+

@@ -53,7 +53,13 @@ struct WebContainer: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.isOpaque = false
-        webView.backgroundColor = UIColor(red: 0.008, green: 0.059, blue: 0.035, alpha: 1)  // entry green #020f09
+        // Behind the page (launch, overscroll): the app's own background for the current appearance,
+        // light #eef8f2 / dark #020f09 on the sign-in screen's family of greens.
+        webView.backgroundColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.008, green: 0.059, blue: 0.035, alpha: 1)
+                : UIColor(red: 0.933, green: 0.973, blue: 0.949, alpha: 1)
+        }
         webView.scrollView.backgroundColor = webView.backgroundColor
         #if DEBUG
         if #available(iOS 16.4, *) { webView.isInspectable = true }   // Safari › Develop › Simulator

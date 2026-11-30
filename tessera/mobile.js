@@ -178,6 +178,7 @@
       <div class="m-grab" aria-hidden="true"></div>
       <div class="m-me"><span class="usertile role-${u.role}">${esc(tile ? tile.textContent : '')}</span><div><b>${esc(whoName)}</b><small>${esc(whoTitle)}</small></div><button class="m-icon" data-act="m-close" aria-label="Close menu">${ICON.close}</button></div>
       ${chip ? `<div class="m-chip">${chip.outerHTML}<span class="muted">${esc(lock)}</span></div>` : ''}
+      ${T.themeSwitch ? T.themeSwitch(false) : ''}
       ${groups}
       <button class="btn m-signout" data-act="signout">Sign out</button>
     </div>`;

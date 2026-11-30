@@ -153,6 +153,20 @@
   }
 
   /* ---------------- shared fragments ---------------- */
+  /* Appearance switch: Auto (follow the device), Light, Dark. Compact = icons only. */
+  const TI = {
+    system: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17" /><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" stroke="none"/></svg>',
+    light: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+    dark: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z"/></svg>',
+  };
+  function themeSwitch(compact) {
+    const cur = store.theme.get();
+    const opt = (t, label, tip) => `<button type="button" role="radio" aria-checked="${cur === t}" data-act="theme" data-t="${t}" title="${tip}"${compact ? ` aria-label="${label}"` : ''}>${TI[t]}${compact ? '' : `<span>${label}</span>`}</button>`;
+    return `<div class="theme-switch${compact ? ' compact' : ''}" role="radiogroup" aria-label="Appearance">${opt('system', 'Auto', 'Match this device')}${opt('light', 'Light', 'Light mode')}${opt('dark', 'Dark', 'Dark mode')}</div>`;
+  }
+  T.themeSwitch = themeSwitch;
+  window.addEventListener('tessera-theme', () => { if (T.S) render(); }); // the device switched between light and dark
+
   const LOGO = `<svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><rect x="1" y="1" width="12" height="12" rx="2" fill="#4fbfc3"/><rect x="15" y="1" width="12" height="12" rx="2" fill="#2c8f94"/><rect x="1" y="15" width="12" height="12" rx="2" fill="#2c8f94"/><rect x="15" y="15" width="12" height="12" rx="2" fill="#e2ecee"/></svg>`;
   const pill = (cls, txt) => `<span class="pill ${cls}">${esc(txt)}</span>`;
   const statePill = (s) => {
@@ -191,7 +205,7 @@
     return `<div class="entry">
       <div class="e-aurora" aria-hidden="true"><i></i><i></i><i></i></div>
       <div class="e-mosaic" aria-hidden="true">${entryMosaic(96)}</div>
-      <header class="e-top"><div class="e-brand">${LOGO}<div><b>Tessera Health</b><small>${esc(SEED.org.name)}</small></div></div><span class="e-live"><i></i>Pitch demo</span></header>
+      <header class="e-top"><div class="e-brand">${LOGO}<div><b>Tessera Health</b><small>${esc(SEED.org.name)}</small></div></div><span class="e-tools">${themeSwitch(true)}<span class="e-live"><i></i>Pitch demo</span></span></header>
       <div class="e-body">
         <div class="e-pitch">
           <span class="e-kicker">Hospital management, reimagined</span>
@@ -217,7 +231,7 @@
     return `<div class="entry e-mfa">
       <div class="e-aurora" aria-hidden="true"><i></i><i></i><i></i></div>
       <div class="e-mosaic" aria-hidden="true">${entryMosaic(96)}</div>
-      <header class="e-top"><div class="e-brand">${LOGO}<div><b>Tessera Health</b><small>Multi-factor sign-in</small></div></div></header>
+      <header class="e-top"><div class="e-brand">${LOGO}<div><b>Tessera Health</b><small>Multi-factor sign-in</small></div></div>${themeSwitch(true)}</header>
       <div class="e-mfa-card">
         <div class="e-key" aria-hidden="true"><span></span><span></span><span></span><b class="g-${g}">${esc(initials(u.name))}</b></div>
         <span class="e-kicker">Confirm it's you</span>
@@ -238,11 +252,11 @@
       <aside class="rail">
         <div class="brand">${LOGO}<div><b>Tessera Health</b><small>${esc(SEED.org.name)}</small></div></div>
         <nav aria-label="Main">${nav}</nav>
-        <div class="who"><div class="row" style="gap:10px;flex-wrap:nowrap"><span class="usertile role-${u.role}" aria-hidden="true">${esc(initials(u.name))}</span><div><b>${esc(u.name)}</b><br><span>${esc(u.title)}</span></div></div><button data-act="signout">Sign out</button><span class="lockline">Locks after ${idleMin()} min idle</span></div>
+        <div class="who"><div class="row" style="gap:10px;flex-wrap:nowrap"><span class="usertile role-${u.role}" aria-hidden="true">${esc(initials(u.name))}</span><div><b>${esc(u.name)}</b><br><span>${esc(u.title)}</span></div></div>${themeSwitch(false)}<button data-act="signout">Sign out</button><span class="lockline">Locks after ${idleMin()} min idle</span></div>
       </aside>
       <div class="main">
         <div class="topbar"><div class="crumbs">${(() => { const sec = navFor(u).find((x) => x[1].some((n) => n[0] === route)); return sec ? `<span class="eyebrow">${sec[0]}</span>` : route === 'patient' ? '<span class="eyebrow">Chart</span>' : ''; })()}<h1>${v.title}</h1>${v.sub ? `<small>${v.sub}</small>` : ''}</div>
-          <div class="row" style="gap:8px">${T.topbarExtras ? T.topbarExtras(u) : ''}<span class="rolechip"><i>${ROLE_LABEL[u.role]}</i>${esc(scopeOf(u))}</span></div></div>
+          <div class="row" style="gap:8px">${themeSwitch(true)}${T.topbarExtras ? T.topbarExtras(u) : ''}<span class="rolechip"><i>${ROLE_LABEL[u.role]}</i>${esc(scopeOf(u))}</span></div></div>
         <div class="strip" aria-hidden="true"></div>
         <div class="content">${LIVE && route === 'home' ? `<div class="banner info"><p><b>Live mode.</b> Sign-in, your patient list, charts, orders, results, notes, lab orders, the eMAR, pharmacist verification, vitals, care plans, rapid-response records, medication reconciliation, break-the-glass and the audit log come from the Tessera API, which checks every change. Nothing is stored on this device. Front office, billing, diagnostics and other modules still use synthetic demo data until Phase 4.</p></div>` : ''}${v.body}</div>
         <div class="demo-foot">Tessera Health prototype · synthetic patients · data stays on this device · not real-time</div>
@@ -698,6 +712,7 @@
     'mfa-cancel': () => { UI.pending = null; render(); },
     'login-filter': (d) => { UI.loginFilter = d.g; render(); },
     signout: () => signOut('You signed out.'),
+    theme: (d) => { store.theme.set(d.t); render(); },
     'close-modal': () => { UI.modal = null; render(); },
     'close-modal-bg': (d, el, e) => { if (e.target === el) { UI.modal = null; render(); } },
     reveal: (d) => { const p = P(d.p); UI.revealed.add(p.id); audit('reveal-contact', { patient: p, detail: 'phone number unmasked' }); render(); },
@@ -1076,7 +1091,7 @@
           <button class="btn primary" type="submit">Continue</button></form>`;
     return `<div class="entry">
       <div class="e-aurora" aria-hidden="true"><i></i><i></i><i></i></div>
-      <header class="e-top"><div class="e-brand">${LOGO}<div><b>Tessera Health</b><small>${esc(SEED.org.name)}</small></div></div><span class="e-live"><i></i>Live</span></header>
+      <header class="e-top"><div class="e-brand">${LOGO}<div><b>Tessera Health</b><small>${esc(SEED.org.name)}</small></div></div><span class="e-tools">${themeSwitch(true)}<span class="e-live"><i></i>Live</span></span></header>
       <div class="e-body"><div class="e-panel" style="max-width:440px;margin:0 auto">
         <div class="e-panel-head"><h2>${st === 'mfa' ? 'Confirm it’s you' : 'Sign in'}</h2><p>${st === 'mfa' ? 'Enter the code your authenticator app shows now. Codes change every 30 seconds.' : 'Password, then a code from your authenticator app. The session locks after ' + idleMin() + ' minutes idle.'}</p></div>
         ${UI.msg ? `<div class="e-msg" role="alert">${esc(UI.msg)}</div>` : ''}
