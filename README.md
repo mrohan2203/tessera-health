@@ -101,7 +101,9 @@ Phase 5a hardens it:
 - **Monitoring:** health, readiness and metrics, with no health data in logs or metrics.
 - **Testing:** a security probe across every route, and a load test (about 1,100 requests a second, p95 under 90 ms).
 
-The threat model is in [`backend/SECURITY.md`](backend/SECURITY.md). Deploying to AWS is next.
+The threat model is in [`backend/SECURITY.md`](backend/SECURITY.md).
+
+Phase 5b makes it deployable to AWS (us-west-2). The API container, the Terraform for the whole stack and a step-by-step runbook are in [`infra/DEPLOY.md`](infra/DEPLOY.md). It is validated locally and has not been applied to an AWS account.
 
 ## Credits
 

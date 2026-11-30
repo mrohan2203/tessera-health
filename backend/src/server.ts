@@ -12,9 +12,9 @@ import cookie from '@fastify/cookie';
 import { appPool, withAudit, auditOnly, type Actor } from './db.ts';
 import { kms, sealWithKek, decText, decJson, openWithKek, blindIndex, verifyPassword, totpStep, newSessionToken, sessionHash } from './crypto.ts';
 import { take } from './ratelimit.ts';
-import { LocalWorm, writeCheckpoint, verifyCheckpoints } from './worm.ts';
+import { LocalWorm, S3Worm, writeCheckpoint, verifyCheckpoints } from './worm.ts';
 export const auditKey = () => (env.AUDIT_SIGNING_KEY_HEX ? Buffer.from(env.AUDIT_SIGNING_KEY_HEX, 'hex') : null);
-export const worm = () => new LocalWorm(env.WORM_DIR);
+export const worm = () => (env.WORM_BUCKET ? new S3Worm(env.WORM_BUCKET, env.WORM_RETENTION_DAYS) : new LocalWorm(env.WORM_DIR));
 import { pkce, randomState, authorizeUrl, exchange, verifyIdToken } from './oidc.ts';
 import { metrics, logLine } from './observe.ts';
 import { env } from './env.ts';
@@ -618,7 +618,7 @@ export function build() {
      issued when a signed-in user authorises it (POST /api/fhir/authorize). A token acts as that user:
      the same role, care relationships, row-level security and projection, narrowed further by the
      app's scopes. Revoking the app in Hospital configuration kills its tokens. Every read is audited. */
-  const FHIR_BASE = `http://localhost:${env.API_PORT}/fhir/r4`;
+  const FHIR_BASE = `${env.PUBLIC_API || `http://localhost:${env.API_PORT}`}/fhir/r4`;
   const interopApps = async (c: any) => { const k = await orgKey(c); const r = (await c.query("select body_enc from app.ops where coll = 'interop' and key = 'apps'")).rows[0]; return r ? decJson(k, r.body_enc) || [] : []; };
   app.post('/api/fhir/authorize', async (req: any, reply) => {
     const s = await requireUser(req, reply); if (!s) return;
@@ -765,9 +765,19 @@ export function build() {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const app = build();
-  await app.listen({ port: env.API_PORT, host: 'localhost' });
+  await app.listen({ port: env.API_PORT, host: env.LISTEN_HOST }); // 0.0.0.0 in the container, behind the load balancer
   // Signed write-once checkpoint of the audit chain every 5 minutes
-  const cp = async () => { try { if (auditKey()) await writeCheckpoint(appPool, worm(), auditKey()!); } catch (e) { logLine({ msg: 'audit checkpoint failed', error: (e as Error).message }); } };
+  // Several API instances run behind the load balancer: a database lock lets exactly one write each
+  // checkpoint, so the chain of checkpoints never forks
+  const cp = async () => {
+    if (!auditKey()) return;
+    const c = await appPool.connect();
+    try {
+      if (!(await c.query('select pg_try_advisory_lock(7151772) as ok')).rows[0].ok) return;
+      try { const r = await writeCheckpoint(c, worm(), auditKey()!); if (r) logLine({ msg: 'audit checkpoint', seq: r.seq }); }
+      finally { await c.query('select pg_advisory_unlock(7151772)'); }
+    } catch (e) { logLine({ msg: 'audit checkpoint failed', error: (e as Error).message }); } finally { c.release(); }
+  };
   await cp(); setInterval(cp, 5 * 60000).unref(); // same site as the app on localhost, so the SameSite=Strict cookie is sent
   console.log(`Tessera API on http://localhost:${env.API_PORT} (app origin ${env.APP_ORIGIN})`);
 }

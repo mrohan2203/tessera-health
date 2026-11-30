@@ -3,8 +3,9 @@
 import pg from 'pg';
 import { readFileSync, readdirSync } from 'node:fs';
 import { env } from './env.ts';
+import { conn } from './db.ts';
 
-const su = new pg.Client({ host: 'localhost', port: env.PGPORT, database: 'postgres', user: 'postgres', password: env.OWNER_PASSWORD });
+const su = new pg.Client(conn('admin', 'postgres'));
 await su.connect();
 const role = async (name: string, pw: string) => {
   const r = await su.query('select 1 from pg_roles where rolname = $1', [name]);
@@ -12,17 +13,19 @@ const role = async (name: string, pw: string) => {
 };
 await role('tessera_owner', env.OWNER_PASSWORD);
 await role('tessera_app', env.APP_PASSWORD);
+// On RDS the admin user is not a true superuser: it must belong to the owner role to create the database for it
+await su.query('grant tessera_owner to current_user').catch(() => {});
 if (!(await su.query("select 1 from pg_database where datname = 'tessera'")).rowCount) await su.query('create database tessera owner tessera_owner');
 await su.end();
 
-const suDb = new pg.Client({ host: 'localhost', port: env.PGPORT, database: 'tessera', user: 'postgres', password: env.OWNER_PASSWORD });
+const suDb = new pg.Client(conn('admin'));
 await suDb.connect();
 await suDb.query('create extension if not exists pgcrypto');
 await suDb.query('revoke all on database tessera from public');
 await suDb.query('grant connect on database tessera to tessera_app');
 await suDb.end();
 
-const own = new pg.Client({ host: 'localhost', port: env.PGPORT, database: 'tessera', user: 'tessera_owner', password: env.OWNER_PASSWORD });
+const own = new pg.Client(conn('owner'));
 await own.connect();
 await own.query('create table if not exists public.schema_migrations (name text primary key, applied_at timestamptz not null default now())');
 const done = new Set((await own.query('select name from public.schema_migrations')).rows.map((r) => r.name));

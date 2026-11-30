@@ -19,9 +19,32 @@ export class LocalWorm implements WormStore {
   async list() { return readdirSync(this.dir).filter((f) => /^checkpoint-\d{12}\.json$/.test(f)).sort(); }
   async get(name: string) { return readFileSync(join(this.dir, name), 'utf8'); }
 }
-/* Production: S3 PutObject with x-amz-object-lock-mode=COMPLIANCE and a retain-until date beyond the
-   retention period (six years for HIPAA documentation), in a bucket created with Object Lock. Not
-   wired here; it needs the AWS deployment (Phase 5b). */
+/* Production: an S3 bucket created with Object Lock. Each checkpoint is written in compliance mode with a
+   retain-until date six years out: nobody, including the account root, can delete or change it before
+   then. If-None-Match stops a second object being written under the same name, and Content-MD5 is
+   required by S3 for locked writes. */
+import { createHash } from 'node:crypto';
+import { s3 } from './aws.ts';
+export class S3Worm implements WormStore {
+  bucket: string; days: number;
+  constructor(bucket: string, days = 2190) { this.bucket = bucket; this.days = days; }
+  async put(name: string, body: string) {
+    const until = new Date(Date.now() + this.days * 864e5).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    try {
+      await s3('PUT', this.bucket, name, {}, body, { 'content-type': 'application/json', 'content-md5': createHash('md5').update(body).digest('base64'), 'if-none-match': '*', 'x-amz-object-lock-mode': 'COMPLIANCE', 'x-amz-object-lock-retain-until-date': until });
+    } catch (e: any) { if (e.status === 412) { const x: any = new Error(`EEXIST: ${name} already written`); x.code = 'EEXIST'; throw x; } throw e; }
+  }
+  async list() {
+    const out: string[] = []; let token = '';
+    do {
+      const xml = await s3('GET', this.bucket, '', { 'list-type': '2', prefix: 'checkpoint-', ...(token ? { 'continuation-token': token } : {}) });
+      for (const m of xml.matchAll(/<Key>(checkpoint-\d{12}\.json)<\/Key>/g)) out.push(m[1]);
+      token = (xml.match(/<NextContinuationToken>([^<]+)/) || [])[1] || '';
+    } while (token);
+    return out.sort();
+  }
+  async get(name: string) { return s3('GET', this.bucket, name); }
+}
 
 const sign = (key: Buffer, c: Omit<Checkpoint, 'sig'>) => createHmac('sha256', key).update(JSON.stringify([c.seq, c.hash, c.count, c.at, c.prev])).digest('hex');
 const name = (seq: number) => `checkpoint-${String(seq).padStart(12, '0')}.json`;

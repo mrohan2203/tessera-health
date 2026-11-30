@@ -1,0 +1,9 @@
+# Copy to terraform.tfvars (git-ignored) and fill in.
+domain            = "bayview-health.org"         # a Route 53 domain you control
+route53_zone_id   = "Z0123456789ABCDEFGHIJ"
+image_tag         = "replace-with-git-sha"
+oidc_issuer       = "https://bayview.okta.com/oauth2/default"
+oidc_client_id    = "0oa1b2c3d4EXAMPLE"
+alarm_email       = "oncall@bayview-health.org"
+# db_instance_class = "db.t4g.medium"
+# nat_gateways      = 2

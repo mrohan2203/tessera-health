@@ -21,7 +21,9 @@
     "rotate-kek": "node --experimental-strip-types --no-warnings src/rotate-kek.ts",
     "audit:checkpoint": "node --experimental-strip-types --no-warnings src/audit-cli.ts checkpoint",
     "audit:verify": "node --experimental-strip-types --no-warnings src/audit-cli.ts verify",
-    "loadtest": "node --experimental-strip-types --no-warnings scripts/loadtest.ts"
+    "loadtest": "node --experimental-strip-types --no-warnings scripts/loadtest.ts",
+    "create-user": "node --experimental-strip-types --no-warnings src/create-user.ts",
+    "start": "node --experimental-strip-types --no-warnings src/server.ts"
   },
   "dependencies": {
     "@fastify/cookie": "^11.1.5",

@@ -17,7 +17,41 @@ The prototype enforces its security rules in the browser. This folder holds the 
 | 4a · The rest of the app | Front office, ER registration, lab, radiology, blood bank, billing, insurance, OT, quality, admin tools, portal | **Done** (local) |
 | 4b · Interfaces | FHIR API, notifications, privacy analytics over the server audit log | **Done** (local) |
 | 5a · Hardening | Identity provider, rate limits, single-use codes, write-once audit, key rotation, backup and restore drill, monitoring, security probe, load test, threat model | **Done** (local) |
-| 5b · Deployment | AWS (KMS, RDS, S3 Object Lock, WAF, ECS, CloudWatch), BAAs, independent penetration test, formal HIPAA risk analysis | Next |
+| 5b · Deployment | AWS us-west-2: ECS Fargate, RDS, KMS, S3 Object Lock, WAF, CloudFront, CloudWatch, CloudTrail, AWS Backup | **Ready to deploy** (written and validated; not applied) |
+| After 5b | BAAs, independent penetration test, formal HIPAA risk analysis, iPhone live build, outbox delivery | Open |
+
+## Phase 5b: deployment to AWS (us-west-2)
+
+The runbook is [`../infra/DEPLOY.md`](../infra/DEPLOY.md), and the infrastructure is [`../infra/terraform/`](../infra/terraform/). Nothing has been applied to an AWS account; that needs you (the account, the domain, BAAs).
+
+### The API is cloud-ready
+
+- **Master key from AWS KMS** ([`src/aws.ts`](src/aws.ts)): in production the master key exists only as KMS ciphertext. It is unwrapped once at start-up by the task role, with an encryption context, and logged by CloudTrail.
+  - There is no AWS SDK: requests are signed with Signature Version 4 on Node's own crypto, checked against AWS's published IAM and S3 signing examples.
+- **Write-once checkpoints in S3** (`S3Worm`): Object Lock in compliance mode for six years, with Content-MD5 and If-None-Match. A database lock means only one API instance writes each checkpoint.
+- **Production refuses to start** without the master key from KMS, TLS to the database (certificate verified against the RDS bundle), the write-once bucket, or the audit signing key. It also never reads a `.env` file, and the seed command refuses to run.
+- **Accounts:** `npm run create-user` creates staff accounts for sign-in through the identity provider. No password or authenticator secret is ever shown.
+
+### The infrastructure (Terraform, 11 files)
+
+- **Network:** three tiers (load balancer, private API, isolated database), VPC endpoints for AWS services, flow logs.
+- **Keys:** two KMS keys, both rotating. One only wraps the master key and can be used only by the API role.
+- **Database:** RDS Postgres 15, Multi-AZ, encrypted, TLS forced, 35 days of point-in-time recovery, deletion-protected. AWS Backup with a compliance vault lock.
+- **Storage:** S3 Object Lock for the checkpoints. The app bucket can be read only by CloudFront.
+- **Front door:** HTTPS-only load balancer (TLS 1.2/1.3) with WAF (AWS managed rules plus shared sign-in and API rate limits, with auth headers and query strings redacted from logs). Metrics are not reachable from the internet.
+- **Containers:** ECS Fargate, two tasks, read-only root file system, non-root, automatic rollback. A separate admin task is the only one that gets the database admin password.
+- **Web app:** CloudFront with HSTS, a strict Content Security Policy and other security headers.
+- **Monitoring:** alarms by email (audit checkpoint failure, 5xx errors, unhealthy hosts, database, WAF blocks) and CloudTrail with log-file validation.
+
+### Verified
+
+- **`terraform validate`:** passes (Terraform 1.17, AWS provider 5.100), and `terraform fmt` is clean.
+- **Container image** (`backend/Dockerfile`): builds at 249 MB and runs as non-root.
+  - In production mode it refuses to start with a plaintext key.
+  - On a read-only file system against Postgres, readiness passed and it served about 1,100 requests a second with 0 errors and p95 under 35 ms.
+- **`npm test`: 70 tests**, 4 of them new: the AWS signing examples, KMS Decrypt, the S3 write-once store, and the production start-up guards with a full KMS unwrap against a mock.
+- **Web app under the production Content Security Policy:** all 74 workflows pass, with no violations except one test's deliberate unreachable-API call.
+- **`infra/build-web.sh`:** builds the web app with `config.js` pointing at the API.
 
 ## Phase 5a: hardening
 

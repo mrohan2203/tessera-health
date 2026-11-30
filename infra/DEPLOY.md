@@ -1,0 +1,160 @@
+# Deploying Tessera Health to AWS (us-west-2)
+
+This runbook takes Tessera from this repository to a running service at `https://app.<your-domain>` and `https://api.<your-domain>`. Every step is a command you run (or approve). Nothing here runs by itself.
+
+## Before you start: decisions and agreements
+
+| | |
+|---|---|
+| **Business associate agreements** | Sign the AWS BAA (AWS Artifact, in the console) and BAAs with your identity provider and any messaging provider **before any real patient data** is loaded. Synthetic data needs none. |
+| **HIPAA-eligible services only** | Everything this uses is on AWS's HIPAA-eligible list: ECS Fargate, ECR, RDS, S3, KMS, Secrets Manager, ALB, WAF, CloudFront, CloudWatch, CloudTrail, Route 53, ACM, AWS Backup and SNS. |
+| **Domain** | A domain in Route 53 that you control, e.g. `bayview-health.org`. The app and API must share it (`app.` and `api.`), because the session cookie is SameSite=Strict. |
+| **Identity provider** | An OpenID Connect app in Okta or Entra ID: a web app with authorization code and PKCE, redirect URI `https://api.<domain>/api/auth/oidc/callback`, `preferred_username` set to the Tessera username, and MFA required, so the token's `amr` includes `mfa`. |
+| **Who runs this** | Someone with administrator rights in the AWS account, using short-lived credentials (AWS IAM Identity Center / SSO), not access keys. |
+
+## What gets built
+
+```
+            Internet
+               │ HTTPS (TLS 1.2/1.3)
+   ┌───────────┴────────────┐
+   │ CloudFront + headers   │──▶ S3 (web app, private, CloudFront-only)
+   │ WAF ─▶ Load balancer   │
+   └───────────┬────────────┘
+     public subnets │ 8787
+   ┌────────────────┴──────────────┐
+   │ ECS Fargate: tessera-api ×2   │──▶ KMS (unwrap master key), Secrets Manager, S3 Object Lock (audit
+   │ private subnets, no public IP │    checkpoints), CloudWatch: all through VPC endpoints
+   └────────────────┬──────────────┘──▶ NAT ─▶ identity provider (only egress to the internet)
+                    │ 5432 (TLS forced)
+   ┌────────────────┴──────────────┐
+   │ RDS Postgres 15, Multi-AZ     │──▶ AWS Backup vault (locked), 35 days point-in-time recovery
+   │ database subnets, no route out│
+   └───────────────────────────────┘
+```
+
+## 1. One-time: the Terraform state bucket
+
+```bash
+export AWS_REGION=us-west-2
+ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+aws s3api create-bucket --bucket tessera-tfstate-$ACCOUNT --create-bucket-configuration LocationConstraint=us-west-2
+aws s3api put-bucket-versioning --bucket tessera-tfstate-$ACCOUNT --versioning-configuration Status=Enabled
+aws s3api put-bucket-encryption --bucket tessera-tfstate-$ACCOUNT --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"aws:kms"}}]}'
+aws s3api put-public-access-block --bucket tessera-tfstate-$ACCOUNT --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+```
+
+Create `infra/terraform/backend.hcl`:
+
+```hcl
+bucket       = "tessera-tfstate-<ACCOUNT>"
+key          = "prod/terraform.tfstate"
+region       = "us-west-2"
+encrypt      = true
+use_lockfile = true
+```
+
+The state holds generated secrets (database role passwords, keys), so keep the bucket restricted to administrators.
+
+## 2. Settings
+
+Copy `infra/terraform/terraform.tfvars.example` to `terraform.tfvars` and fill it in. It is git-ignored.
+
+## 3. Build and push the API image
+
+```bash
+cd backend
+TAG=$(git rev-parse --short HEAD)
+docker build --platform linux/arm64 -t tessera-api:$TAG .
+```
+
+The first apply creates the ECR repository, so on a first deployment run step 4 with `-target=aws_ecr_repository.api` first, then:
+
+```bash
+REPO=$(terraform -chdir=../infra/terraform output -raw ecr_repository)
+aws ecr get-login-password | docker login --username AWS --password-stdin ${REPO%/*}
+docker tag tessera-api:$TAG $REPO:$TAG && docker push $REPO:$TAG
+```
+
+## 4. Create the infrastructure
+
+```bash
+cd infra/terraform
+terraform init -backend-config=backend.hcl
+terraform plan -var image_tag=$TAG -out tessera.plan    # read it
+terraform apply tessera.plan
+```
+
+The API service will not become healthy until steps 5 and 6 are done: it refuses to start without the master key.
+
+## 5. The two secrets Terraform never sees
+
+**Master key.** KMS creates a 256-bit key and returns it only encrypted, so the plaintext never exists outside KMS and the running API:
+
+```bash
+KEY=$(terraform output -raw master_key_alias)
+CIPHER=$(aws kms generate-data-key-without-plaintext --key-id $KEY --key-spec AES_256 \
+  --encryption-context app=tessera,purpose=master-key --query CiphertextBlob --output text)
+aws secretsmanager put-secret-value --secret-id $(terraform output -raw kek_secret) --secret-string "$CIPHER"
+```
+
+**Identity provider client secret**, from Okta or Entra ID:
+
+```bash
+aws secretsmanager put-secret-value --secret-id $(terraform output -raw oidc_secret) --secret-string '<client secret>'
+```
+
+## 6. Database: migrations and the first administrator
+
+These run as one-off tasks. The admin task is the only one that receives the database admin password.
+
+```bash
+CLUSTER=$(terraform output -raw cluster); TASK=$(terraform output -raw admin_task)
+NET="awsvpcConfiguration={subnets=[$(terraform output -raw private_subnets)],securityGroups=[$(terraform output -raw api_security_group)],assignPublicIp=DISABLED}"
+aws ecs run-task --cluster $CLUSTER --task-definition $TASK --launch-type FARGATE --network-configuration "$NET"
+aws ecs run-task --cluster $CLUSTER --task-definition $TASK --launch-type FARGATE --network-configuration "$NET" \
+  --overrides '{"containerOverrides":[{"name":"admin","command":["node","src/create-user.ts","--username","<idp username>","--name","<Full Name>","--role","admin"]}]}'
+```
+
+The first command runs the migrations. Follow progress in CloudWatch Logs, group `/tessera-prod/api`, stream prefix `api`. The seed command refuses to run in production: no synthetic patients reach this database.
+
+Then restart the API so it picks up the master key:
+
+```bash
+aws ecs update-service --cluster $CLUSTER --service api --force-new-deployment
+```
+
+## 7. Publish the web app
+
+```bash
+cd ../..
+sh infra/build-web.sh https://api.<domain>          # writes dist/web with config.js pointing at the API
+aws s3 sync dist/web s3://$(terraform -chdir=infra/terraform output -raw app_bucket) --delete
+aws cloudfront create-invalidation --distribution-id $(terraform -chdir=infra/terraform output -raw app_distribution) --paths '/*'
+```
+
+## 8. Check it
+
+- `https://api.<domain>/api/health` returns `{"ok":true}`. The load balancer itself checks `/api/ready` (database, keys and audit) on every task.
+- `https://app.<domain>` shows "Sign in with your organisation". Sign in as the administrator from step 6.
+- In the app, open **Audit log → Verify chain**: the chain is intact and checkpoints match. The first checkpoint is written within five minutes.
+- In CloudTrail, find the `Decrypt` event on the master key from the task role, once per task start.
+- Confirm the alarm-email subscription SNS sent you.
+
+## Day 2
+
+| Task | How |
+|---|---|
+| **Deploy a new version** | Build and push with a new tag, then `terraform apply -var image_tag=<tag>`. ECS rolls tasks over one by one and rolls back by itself if they fail health checks. |
+| **New migrations** | Re-run the admin task from step 6 (its default command is `migrate`). |
+| **Add staff** | Administrators add accounts in the app. A role change needs a second administrator. |
+| **Restore drill** (quarterly) | Restore the latest AWS Backup snapshot to a new instance and run `npm run drill`-style checks against it (chain verifies, counts match, a record decrypts). Record the time it took. |
+| **Suspected key compromise** | Make a new master key ciphertext (step 5), then run `rotate-kek` as an admin task with both old and new keys. |
+| **Penetration test** | Before go-live, commission an independent test. `backend/test/probe.test.ts` is a regression check, not a substitute. |
+
+## What this does not do yet
+
+- **The iPhone app:** it still runs the offline demo. A live build needs `TESSERA_CONFIG.apiBase` set in `ios/` and App Store distribution.
+- **Outbox delivery:** pager, email and SMS messages are queued in `app.outbox`, but no worker sends them. It needs a messaging provider covered by a BAA.
+- **Signing-key separation:** the audit signing key is in Secrets Manager under the same account. For stronger separation, move it to a KMS asymmetric key or to a separate security account.
+- **Infrastructure cost:** two NAT gateways, a Multi-AZ RDS instance and two Fargate tasks come to roughly **US$300–400 a month** before traffic. Use `nat_gateways = 1` and a smaller database class to cut that for a pilot.

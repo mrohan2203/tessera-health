@@ -12,12 +12,13 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'nod
 import pg from 'pg';
 import { kms, newDek, sealBytes, openBytes, decText } from './crypto.ts';
 import { env } from './env.ts';
+import { conn } from './db.ts';
 
 const BIN = process.env.PG_BIN || '/opt/homebrew/opt/postgresql@15/bin';
 const DIR = new URL('../backups/', import.meta.url).pathname;
-const pgEnv = { ...process.env, PGPASSWORD: env.OWNER_PASSWORD, PGHOST: 'localhost', PGPORT: String(env.PGPORT), PGUSER: 'postgres', LC_ALL: 'en_US.UTF-8' };
+const pgEnv = { ...process.env, PGPASSWORD: env.PG_ADMIN_PASSWORD, PGHOST: env.PGHOST, PGPORT: String(env.PGPORT), PGUSER: env.PG_ADMIN_USER, PGSSLMODE: env.PGSSL ? 'verify-full' : 'prefer', ...(env.PGSSL_CA ? { PGSSLROOTCERT: env.PGSSL_CA } : {}), LC_ALL: 'en_US.UTF-8' };
 const counts = async (db: string) => {
-  const c = new pg.Client({ host: 'localhost', port: env.PGPORT, database: db, user: 'postgres', password: env.OWNER_PASSWORD }); await c.connect();
+  const c = new pg.Client(conn('admin', db)); await c.connect();
   try { const q = async (t: string) => +(await c.query(`select count(*) from ${t}`)).rows[0].count;
     return { patients: await q('app.patients'), records: await q('app.records'), ops: await q('app.ops'), users: await q('app.users'), audit: await q('audit.log') }; }
   finally { await c.end(); }
@@ -43,12 +44,12 @@ export async function drill(file?: string) {
   const hl = buf.readUInt32BE(4); const head = JSON.parse(buf.subarray(8, 8 + hl).toString());
   const dump = openBytes(kms.unwrap(Buffer.from(head.wrapped, 'base64')), buf.subarray(8 + hl));
   const tmp = `${DIR}.drill.dump`; writeFileSync(tmp, dump, { mode: 0o600 });
-  const admin = new pg.Client({ host: 'localhost', port: env.PGPORT, database: 'postgres', user: 'postgres', password: env.OWNER_PASSWORD }); await admin.connect();
+  const admin = new pg.Client(conn('admin', 'postgres')); await admin.connect();
   try {
     await admin.query('drop database if exists tessera_drill'); await admin.query('create database tessera_drill owner tessera_owner');
     execFileSync(`${BIN}/pg_restore`, ['-d', 'tessera_drill', '--exit-on-error', tmp], { env: pgEnv });
     const got = await counts('tessera_drill');
-    const c = new pg.Client({ host: 'localhost', port: env.PGPORT, database: 'tessera_drill', user: 'tessera_owner', password: env.OWNER_PASSWORD }); await c.connect();
+    const c = new pg.Client(conn('owner', 'tessera_drill')); await c.connect();
     let chain: any, sample = '';
     try {
       chain = (await c.query('select * from audit.verify()')).rows[0];

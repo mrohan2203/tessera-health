@@ -1,0 +1,56 @@
+variable "region" {
+  type    = string
+  default = "us-west-2"
+}
+variable "env" {
+  type    = string
+  default = "prod"
+}
+variable "domain" {
+  description = "Registrable domain you control in Route 53, e.g. bayview-health.org. App and API must share it (the session cookie is SameSite=Strict)."
+  type        = string
+}
+variable "route53_zone_id" {
+  type = string
+}
+variable "app_subdomain" {
+  type    = string
+  default = "app"
+}
+variable "api_subdomain" {
+  type    = string
+  default = "api"
+}
+variable "image_tag" {
+  description = "Tag of the tessera-api image in ECR (immutable tags)."
+  type        = string
+}
+variable "oidc_issuer" {
+  description = "Okta or Entra ID issuer URL, e.g. https://bayview.okta.com/oauth2/default"
+  type        = string
+}
+variable "oidc_client_id" {
+  type = string
+}
+variable "alarm_email" {
+  description = "Where CloudWatch alarms are emailed."
+  type        = string
+}
+variable "db_instance_class" {
+  type    = string
+  default = "db.t4g.medium"
+}
+variable "api_desired_count" {
+  type    = number
+  default = 2
+}
+variable "nat_gateways" {
+  description = "1 is cheaper; 2 keeps egress (identity provider) working if an availability zone fails."
+  type        = number
+  default     = 2
+}
+variable "worm_retention_days" {
+  description = "Audit checkpoints cannot be deleted or changed for this long (HIPAA documentation: six years)."
+  type        = number
+  default     = 2190
+}

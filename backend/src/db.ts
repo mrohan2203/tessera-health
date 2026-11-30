@@ -7,8 +7,15 @@
 import pg from 'pg';
 import { env } from './env.ts';
 
-export const appPool = new pg.Pool({ host: 'localhost', port: env.PGPORT, database: 'tessera', user: 'tessera_app', password: env.APP_PASSWORD, max: 10 });
-export const ownerPool = () => new pg.Pool({ host: 'localhost', port: env.PGPORT, database: 'tessera', user: 'tessera_owner', password: env.OWNER_PASSWORD, max: 2 });
+import { readFileSync } from 'node:fs';
+/* Connection settings for each database role. TLS with certificate verification when PGSSL=1. */
+const ssl = env.PGSSL ? { rejectUnauthorized: true, ...(env.PGSSL_CA ? { ca: readFileSync(env.PGSSL_CA, 'utf8') } : {}) } : undefined;
+export const conn = (role: 'app' | 'owner' | 'admin', database = 'tessera') => ({
+  host: env.PGHOST, port: env.PGPORT, database, ssl,
+  ...(role === 'app' ? { user: 'tessera_app', password: env.APP_PASSWORD } : role === 'owner' ? { user: 'tessera_owner', password: env.OWNER_PASSWORD } : { user: env.PG_ADMIN_USER, password: env.PG_ADMIN_PASSWORD }),
+});
+export const appPool = new pg.Pool({ ...conn('app'), max: 10 });
+export const ownerPool = () => new pg.Pool({ ...conn('owner'), max: 2 });
 
 export interface Actor { id: string; role: string; patient_id?: string | null; }
 export interface AuditEntry { action: string; resource?: string; patient_token?: string; purpose?: string; outcome?: string; detail?: string; }

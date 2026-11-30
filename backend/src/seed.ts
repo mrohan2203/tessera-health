@@ -6,6 +6,8 @@
    - Users: a random development password and an authenticator (TOTP) secret each, written only to
      backend/.dev-credentials.json (git-ignored). Production accounts come from the identity provider. */
 import vm from 'node:vm';
+import { env } from './env.ts';
+if (env.PRODUCTION) { console.error('Refusing to seed synthetic patients into a production database. Use npm run create-admin.'); process.exit(1); }
 import { readFileSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { ownerPool } from './db.ts';

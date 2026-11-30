@@ -8,6 +8,7 @@ import pg from 'pg';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { LocalKms, type Kms } from './crypto.ts';
 import { env } from './env.ts';
+import { conn } from './db.ts';
 
 export async function rotate(db: pg.Pool | pg.Client, from: Kms, to: Kms) {
   const c: any = 'connect' in db && (db as any).totalCount !== undefined ? await (db as pg.Pool).connect() : db;
@@ -28,7 +29,7 @@ export async function rotate(db: pg.Pool | pg.Client, from: Kms, to: Kms) {
 if (import.meta.url === `file://${process.argv[1]}`) {
   const next = process.env.NEW_KEK_HEX || '';
   if (!/^[0-9a-f]{64}$/i.test(next)) { console.error('Set NEW_KEK_HEX to 64 hex characters.'); process.exit(1); }
-  const db = new pg.Client({ host: 'localhost', port: env.PGPORT, database: 'tessera', user: 'tessera_owner', password: env.OWNER_PASSWORD });
+  const db = new pg.Client(conn('owner'));
   await db.connect();
   const n = await rotate(db, new LocalKms(env.KEK_HEX), new LocalKms(next));
   await db.end();
