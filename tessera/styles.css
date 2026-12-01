@@ -1490,3 +1490,12 @@ html.m .topbar .theme-switch{display:none}
 .consent-scope .sub{grid-column:2;font-size:12px}
 .consent-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:6px}
 .consent-actions .btn{min-width:120px;min-height:44px}
+
+/* Staging deployment ribbon (Phase 7) */
+.env-ribbon{position:fixed;top:0;left:0;right:0;z-index:1000;padding:calc(env(safe-area-inset-top,0px) + 3px) 12px 3px;text-align:center;font:600 12px/1.4 var(--sans);letter-spacing:.02em;background:#9a5b06;color:#fff;pointer-events:none}
+html.is-staging body{padding-top:calc(env(safe-area-inset-top,0px) + 23px)}
+.app-scopes{border:1px solid var(--line);border-radius:var(--radius);padding:6px 12px 10px;display:flex;flex-wrap:wrap;gap:6px 16px}
+.app-scopes legend{padding:0 6px;font-size:13px;color:var(--muted)}
+.app-scopes label{display:flex;align-items:center;gap:6px;font-size:14px;min-height:32px}
+.field label.check{display:flex;align-items:flex-start;gap:8px;font-weight:400;line-height:1.4}
+.field label.check input{margin-top:3px}

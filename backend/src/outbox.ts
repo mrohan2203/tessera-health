@@ -9,7 +9,7 @@
    covers them). Development uses a log transport that sends nothing. Addresses never reach a log, the
    audit row or the database outside app.users / the encrypted patient record. */
 import { withAudit, type Actor } from './db.ts';
-import { kms, decText } from './crypto.ts';
+import { kms, decText, blindIndex } from './crypto.ts';
 import { sign, credentials } from './aws.ts';
 import { metrics, logLine } from './observe.ts';
 
@@ -111,7 +111,8 @@ export async function runOnce(transport: Transport, limit = 25) {
       }
       try {
         const ref = await transport.send({ channel: d.channel, to: a.to, subject: d.subject, body: d.body });
-        await c.query("update app.deliveries set status = 'sent', attempts = attempts + 1, sent_at = now(), provider_ref = $2, last_error = null where id = $1", [d.id, String(ref || '').slice(0, 200)]);
+        // SMS keeps a keyed hash of the number (never the number), so a reply can be matched to it
+        await c.query("update app.deliveries set status = 'sent', attempts = attempts + 1, sent_at = now(), provider_ref = $2, last_error = null, addr_idx = $3 where id = $1", [d.id, String(ref || '').slice(0, 200), d.channel === 'email' ? null : blindIndex(a.to)]);
         audit({ action: 'message-send', ...base, detail: `${d.channel} via ${transport.name}` }); stats.sent++; metrics.inc('outbox_deliveries_total', { channel: d.channel, status: 'sent' });
       } catch (e: any) {
         const attempts = d.attempts + 1, last = e.permanent || attempts >= MAX_ATTEMPTS;

@@ -258,8 +258,8 @@
         <div class="topbar"><div class="crumbs">${(() => { const sec = navFor(u).find((x) => x[1].some((n) => n[0] === route)); return sec ? `<span class="eyebrow">${sec[0]}</span>` : route === 'patient' ? '<span class="eyebrow">Chart</span>' : ''; })()}<h1>${v.title}</h1>${v.sub ? `<small>${v.sub}</small>` : ''}</div>
           <div class="row" style="gap:8px">${themeSwitch(true)}${T.topbarExtras ? T.topbarExtras(u) : ''}<span class="rolechip"><i>${ROLE_LABEL[u.role]}</i>${esc(scopeOf(u))}</span></div></div>
         <div class="strip" aria-hidden="true"></div>
-        <div class="content">${LIVE && route === 'home' ? `<div class="banner info"><p><b>Live mode.</b> Sign-in, your patient list, charts, orders, results, notes, lab orders, the eMAR, pharmacist verification, vitals, care plans, rapid-response records, medication reconciliation, break-the-glass and the audit log come from the Tessera API, which checks every change. Nothing is stored on this device. Front office, billing, diagnostics and other modules still use synthetic demo data until Phase 4.</p></div>` : ''}${v.body}</div>
-        <div class="demo-foot">Tessera Health prototype · synthetic patients · data stays on this device · not real-time</div>
+        <div class="content">${LIVE && route === 'home' ? `<div class="banner info"><p><b>Connected to the Tessera service.</b> Everything you see and change is checked by the server and recorded in the audit log. Nothing about patients is kept on this device.</p></div>` : ''}${v.body}</div>
+        <div class="demo-foot">${LIVE ? 'Tessera Health · connected to the Tessera service · updates every 15 seconds' : 'Tessera Health prototype · synthetic patients · data stays on this device · not real-time'}</div>
       </div>
     </div>${UI.modal ? modalHtml() : ''}`;
   }
@@ -672,7 +672,7 @@
     else if (!LIVE) v = VIEWS[route](u, args);
     else {
       // Live mode: modules not yet moved onto the API (Phase 3) may expect records this role is not sent
-      try { v = VIEWS[route](u, args); } catch (e) { console.error(e); v = { title: 'Not connected yet', sub: 'Live mode', body: '<div class="banner info"><p>This module still runs on synthetic demo data and needs records your role is not sent in live mode. It moves onto the Tessera API in Phase 4. Nothing was shown or changed.</p></div><div><a class="btn" href="#home">Back to overview</a></div>' }; }
+      try { v = VIEWS[route](u, args); } catch (e) { console.error(e); v = { title: 'Could not open this page', sub: 'Live mode', body: '<div class="banner warn"><p>This page could not be built from what the server sent for your role. Nothing was shown or changed, and the error was logged in this browser. Try again, or report it with the page name.</p></div><div><a class="btn" href="#home">Back to overview</a></div>' }; }
     }
     app.innerHTML = shell(u, route, v);
     T.after.forEach((fn) => { try { fn(u, route, args); } catch (e) { console.error(e); } });
@@ -1086,6 +1086,8 @@
     render();
     if (store.pendingSignOut.get()) { await store.api('POST', '/api/auth/logout'); store.pendingSignOut.set(false); } // finish a sign-out the last page left in flight
     const ac = await store.api('GET', '/api/auth/config'); UI.liveOidc = ac.ok && ac.data.oidc ? ac.data.issuer : null;
+    if (ac.ok && ac.data.deployment === 'staging' && !document.querySelector('.env-ribbon')) { /* staging holds synthetic data only: say so on every screen */
+      const r = document.createElement('div'); r.className = 'env-ribbon'; r.setAttribute('role', 'note'); r.textContent = 'Staging · synthetic patients only · not for clinical use'; document.body.prepend(r); document.documentElement.classList.add('is-staging'); }
     const se = new URLSearchParams(location.search).get('signin_error'); if (se) UI.msg = 'Your organisation\'s sign-in did not complete, or this account has no access. The attempt was logged.';
     const r = await store.api('GET', '/api/bootstrap');
     if (r.ok) liveLoad(r.data, 'resume');

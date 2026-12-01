@@ -34,6 +34,26 @@ This runbook takes Tessera from this repository to a running service at `https:/
    └───────────────────────────────┘
 ```
 
+## Staging first (synthetic patients only)
+
+Run the whole runbook once with a staging stack before production. Staging is the same code and the same safeguards (KMS, TLS, write-once audit, WAF), with synthetic patients and no BAA needed.
+
+| Setting | Staging |
+|---|---|
+| `terraform.tfvars` | `env = "staging"`, `app_subdomain = "staging-app"`, `api_subdomain = "staging-api"`, `nat_gateways = 1`, `db_instance_class = "db.t4g.small"`, `api_desired_count = 1` |
+| `backend.hcl` | `key = "staging/terraform.tfstate"` (a separate state from production) |
+| Identity provider | A separate Okta or Entra ID app (or a free developer tenant), with test users named like the synthetic staff: `elena.cardio`, `grace.rn`, `sofia.frontdesk`, `dana.admin`, `leo.admin`, … (`backend/seed/synthetic.json` lists them) |
+
+After step 6, load the synthetic data with the admin task: `--overrides '{"containerOverrides":[{"name":"admin","command":["node","src/seed.ts"]}]}'`.
+
+The safeguards against mixing the two up:
+- The first migration marks the database as staging or production, permanently.
+- The API refuses to start against a database marked differently from its settings.
+- The seed refuses unless both the settings and the database say staging.
+- Staging shows an orange "Staging · synthetic patients only" ribbon on every screen.
+
+Expect roughly US$120–180 a month while it runs. `terraform destroy` removes it, except the write-once audit bucket, which Object Lock keeps by design.
+
 ## 1. One-time: the Terraform state bucket
 
 ```bash
@@ -150,6 +170,7 @@ aws cloudfront create-invalidation --distribution-id $(terraform -chdir=infra/te
 3. Set `messaging = true` in `terraform.tfvars` and apply. This creates the `notify.<domain>` sending identity with DKIM, SPF and DMARC records, the configuration set, the SES and SNS endpoints and the task permissions. It also switches the API to `OUTBOX_TRANSPORT=aws`.
 4. Give staff contact details. Administrators edit email and mobile under Users & roles, or use `create-user --email --sms`.
 5. Check: Audit log shows `message-send` rows. Queued messages from before step 3 go out within a minute.
+6. Replies: in AWS End User Messaging, open the origination number, turn on two-way SMS, and choose the SNS topic `$(terraform output -raw sms_inbound_topic)`. A patient who answers an appointment reminder with C then shows as "Confirmed by text" at the front desk. Every reply is audited without the phone number.
 
 ## 10. The iPhone app (live build)
 
@@ -163,11 +184,11 @@ The live build opens `https://app.<domain>` with nothing stored on the phone. Di
 ## 11. Connecting outside apps (SMART on FHIR)
 
 Apps find the endpoints at `https://api.<domain>/fhir/r4/.well-known/smart-configuration`. To add an app:
-1. Record its name, scopes and exact redirect addresses in Hospital configuration → Data exchange.
+1. An administrator registers it in Hospital configuration → Data exchange → **Register an app…**, with its name, who uses it, what it may read, its exact return addresses, and whether it may stay connected (refresh tokens, up to 30 days).
 2. Complete the security review.
-3. Approve it.
+3. A second administrator approves it. Changing an approved app's scopes or addresses sends it back to review.
 
-Patients and clinicians then connect it from the app's own sign-in button, see a consent screen, and can disconnect it under Connected apps. Population exports use `GET /fhir/r4/Patient/$export` with an approved app's token. They cover only what that user may see, and the files are deleted after 24 hours.
+Patients and clinicians then connect it from the app's own sign-in button, see a consent screen, and can disconnect it under Connected apps. Population exports use `GET /fhir/r4/Patient/$export` with an approved app's token, and `_since` for changes after a moment. They cover only what that user may see, and the files are deleted after 24 hours.
 
 ## Day 2
 
@@ -183,7 +204,7 @@ Patients and clinicians then connect it from the app's own sign-in button, see a
 ## What this does not do yet
 
 - **App Store distribution of the iPhone app:** the live build is ready (step 10); publishing it needs your Apple developer account.
-- **Inbound SMS:** replies such as "C to confirm" are not read; STOP opt-outs are handled by SNS.
+- **SMS replies other than C:** they are recorded as not understood; STOP and HELP are handled by AWS.
 - **Signing-key separation:** the audit key is a KMS key in the same account. For stronger separation, create it in a separate security account and grant the task role `kms:Sign` across accounts.
-- **SMART refresh tokens and `_since` exports** are not supported yet.
+- **`_since` exports are per patient:** a patient whose record changed is exported in full.
 - **Infrastructure cost:** two NAT gateways, a Multi-AZ RDS instance and two Fargate tasks come to roughly **US$300–400 a month** before traffic. Use `nat_gateways = 1` and a smaller database class to cut that for a pilot.

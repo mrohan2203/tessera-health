@@ -26,7 +26,8 @@ import { relationsFor } from './care.ts';
 import { FHIR_TYPES, capability, patient, resourcesFor, bundle, outcome, allows, narrowScopes, describeScope, smartConfiguration } from './fhir.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { analyse } from './sentinel.ts';
-import { startWorker, logTransport, awsTransport } from './outbox.ts';
+import { startWorker, logTransport, awsTransport, e164 } from './outbox.ts';
+import { verifySns } from './sns.ts';
 import { readFileSync } from 'node:fs';
 const UNIT_GROUPS: Record<string, string[]> = JSON.parse(readFileSync(new URL('../seed/initial-state.json', import.meta.url), 'utf8')).unitGroups || {};
 
@@ -49,7 +50,7 @@ export function build() {
     if (!env.RATE_LIMITS || req.url === '/api/health' || req.url === '/api/ready') return;
     const kind = req.url.startsWith('/api/auth/') ? 'auth' : req.url.startsWith('/fhir/') ? 'fhir' : 'api';
     const who = kind === 'fhir' && req.headers.authorization ? 'tok:' + sessionHash(String(req.headers.authorization)).toString('hex').slice(0, 16) : kind === 'api' && req.cookies?.tessera_sid ? 'sid:' + sessionHash(req.cookies.tessera_sid).toString('hex').slice(0, 16) : 'ip:' + req.ip;
-    const r = take(kind, who);
+    const r = await take(kind, who);
     if (!r.ok) {
       metrics.inc('rate_limited_total', { kind });
       if (r.auditNow) await auditOnly(null, req.ip, { action: 'rate-limited', outcome: 'denied', detail: `${kind} limit for ${who.slice(0, 4)}…` });
@@ -78,6 +79,7 @@ export function build() {
       if (req.method !== 'GET') return reply.code(405).send({ resourceType: 'OperationOutcome', issue: [{ severity: 'error', code: 'not-supported', diagnostics: 'Read-only API' }] });
       return;
     }
+    if (req.url.split('?')[0] === '/api/sms/inbound') return; // Amazon SNS posts here; the message signature is the proof (src/sns.ts)
     if (req.url.split('?')[0] === '/api/smart/token') { // called by outside apps: any origin, never with cookies; PKCE proves the caller
       reply.header('Access-Control-Allow-Origin', '*').header('Access-Control-Allow-Headers', 'Content-Type').header('Access-Control-Allow-Methods', 'POST');
       if (req.method === 'OPTIONS') return reply.code(204).send();
@@ -112,7 +114,7 @@ export function build() {
   /* ---------- sign-in: password, then authenticator code ---------- */
   /* ---------- sign-in through the identity provider (Phase 5) ---------- */
   const oidcCfg = () => ({ issuer: env.OIDC_ISSUER, clientId: env.OIDC_CLIENT_ID, clientSecret: env.OIDC_CLIENT_SECRET, redirect: env.OIDC_REDIRECT });
-  app.get('/api/auth/config', async () => ({ oidc: !!env.OIDC_ISSUER, issuer: env.OIDC_ISSUER ? new URL(env.OIDC_ISSUER).host : null }));
+  app.get('/api/auth/config', async () => ({ oidc: !!env.OIDC_ISSUER, issuer: env.OIDC_ISSUER ? new URL(env.OIDC_ISSUER).host : null, deployment: env.DEPLOYMENT }));
   app.get('/api/auth/oidc/start', async (_req: any, reply) => {
     if (!env.OIDC_ISSUER) return reply.code(404).send({ error: 'No identity provider is configured.' });
     const state = randomState(), nonce = randomState(), { verifier, challenge } = pkce();
@@ -223,12 +225,15 @@ export function build() {
     if (pids.length) {
       const { rows } = await c.query('select r.coll, r.key, r.patient_id, r.version, r.body_enc, p.dek_wrapped from app.records r join app.patients p on p.id = r.patient_id where r.patient_id = any($1) and ($2::timestamptz is null or r.updated_at > $2) order by r.ord', [pids, since]);
       const deks = new Map<string, Buffer>();
+      // appointment confirmations by text (Phase 7), visible under the same row-level security
+      const conf = new Map<string, string>((await c.query('select patient_id, appt_key, confirmed_at from app.appt_confirmations where patient_id = any($1)', [pids])).rows.map((x: any) => [`${x.patient_id}|${x.appt_key}`, x.confirmed_at.toISOString()]));
       for (const r of rows) {
         if (!POLICY[r.coll]) continue;
         if (!deks.has(r.patient_id)) deks.set(r.patient_id, kms.unwrap(r.dek_wrapped));
         const raw = decJson(deks.get(r.patient_id)!, r.body_enc);
         if (!readable(role, r.coll, raw)) continue;
-        const body = projectItem(role, r.coll, raw); if (body == null) continue;
+        let body = projectItem(role, r.coll, raw); if (body == null) continue;
+        if (r.coll === 'appts' && conf.has(`${r.patient_id}|${r.key}`)) body = { ...body, smsConfirmedAt: conf.get(`${r.patient_id}|${r.key}`) };
         if (ARRAY_COLLS.has(r.coll)) out.records[r.coll].push(body); else out.records[r.coll][r.key] = body;
         out.versions[`${r.coll}|${r.key}`] = r.version;
       }
@@ -520,7 +525,7 @@ export function build() {
         }
       }
       if ((coll === 'er' || coll === 'ot') && !cur) extra += ` · care relationships now ${await recomputeCare(c, pid, pr)}`;
-      await notify(c, coll, old, next, pr.token);
+      await notify(c, coll, old, next, pr.token, key);
       const version = (cur ? cur.version : 0) + 1;
       audit({ action: `write-${coll}`, resource: key, patient_token: pr.token, purpose: PURPOSE[s.role] || 'Operations', detail: (cur ? `updated to v${version}` : 'created') + extra });
       return { ...base, ok: true, version };
@@ -593,18 +598,54 @@ export function build() {
   /* ---------- outbound messages (Phase 4b) ----------
      Pager, email and SMS leave the hospital, so they are built only from tokens and fixed text: never
      a name, MRN or clinical value. A test scans every message. Delivery is a separate worker. */
-  async function outbox(c: any, channel: string, toUser: string | null, toRole: string | null, subject: string, body: string) {
-    await c.query('insert into app.outbox (channel, to_user, to_role, subject, body) values ($1,$2,$3,$4,$5)', [channel, toUser, toRole, subject, body]);
+  async function outbox(c: any, channel: string, toUser: string | null, toRole: string | null, subject: string, body: string, ref: string | null = null) {
+    await c.query('insert into app.outbox (channel, to_user, to_role, subject, body, ref) values ($1,$2,$3,$4,$5,$6)', [channel, toUser, toRole, subject, body, ref]);
   }
-  async function notify(c: any, coll: string, old: any, next: any, token: string) {
+  async function notify(c: any, coll: string, old: any, next: any, token: string, key = '') {
     if (coll === 'labOrders' && next.status === 'Released' && !(old && old.status === 'Released') && String(next.flag || '').length > 1)
       await outbox(c, 'pager', next.by || null, null, 'Critical lab result', `Critical result for ${token}. Open Tessera, Critical results. Reply is not monitored.`);
     if (coll === 'results' && !old) await outbox(c, 'pager', next.to || null, next.to ? null : 'doctor', 'Critical result', `Critical result for ${token} needs acknowledgement. Open Tessera.`);
     if (coll === 'bedRequests' && !old) await outbox(c, 'pager', null, 'receptionist', 'Bed request', `An admission is waiting for a bed in ${String(next.unit || '').slice(0, 12)}. Open Tessera, Bed board.`);
     if (coll === 'roleRequests' && !old) await outbox(c, 'email', null, 'admin', 'Role change to approve', 'A role change is waiting for a second administrator. Open Tessera, Users and roles.');
     if (coll === 'supportReq' && !old) await outbox(c, 'email', null, 'admin', 'Support access request', 'The platform team asked for temporary support access. Open Tessera to approve or decline.');
-    if (coll === 'appts' && !old) await outbox(c, 'sms', null, `patient:${token}`, 'Appointment reminder', 'You have an upcoming visit at Bayview. Reply C to confirm or call (415) 555-0100.');
+    if (coll === 'appts' && !old) await outbox(c, 'sms', null, `patient:${token}`, 'Appointment reminder', 'You have an upcoming visit at Bayview. Reply C to confirm or call (415) 555-0100.', `appts|${key}`);
   }
+  /* ---------- SMS replies (Phase 7) ----------
+     AWS End User Messaging publishes each inbound text to an SNS topic, which posts it here. The
+     signature is checked against SNS's certificate (src/sns.ts) and the topic must be ours. A reply of
+     C, CONFIRM, YES or Y confirms the appointment that the latest reminder to that number was about.
+     Replies to anything else are recorded as unknown; STOP and HELP are handled by AWS itself. */
+  app.post('/api/sms/inbound', async (req: any, reply) => {
+    let m: any; try { m = typeof req.body === 'string' ? JSON.parse(req.body) : req.body; } catch { return reply.code(400).send({ error: 'bad message' }); }
+    try { await verifySns(m, env.SMS_INBOUND_TOPIC_ARN); }
+    catch (e) { await auditOnly(null, req.ip, { action: 'sms-inbound', outcome: 'denied', detail: String((e as Error).message).slice(0, 80) }); return reply.code(403).send({ error: 'not accepted' }); }
+    if (m.Type === 'SubscriptionConfirmation') { // only for our own topic, already checked
+      const su = (() => { try { return new URL(String(m.SubscribeURL)); } catch { return null; } })();
+      const r = su && su.protocol === 'https:' && /^sns\.[a-z0-9-]+\.amazonaws\.com$/.test(su.hostname) ? await fetch(su, { signal: AbortSignal.timeout(5000) }).catch(() => null) : null;
+      await auditOnly(null, req.ip, { action: 'sms-inbound', resource: 'subscription', outcome: r && r.ok ? 'success' : 'failed', detail: 'SNS subscription confirmed' });
+      return reply.code(200).send({ ok: true });
+    }
+    if (m.Type !== 'Notification') return reply.code(200).send({ ok: true });
+    let sms: any; try { sms = JSON.parse(m.Message); } catch { return reply.code(200).send({ ok: true }); }
+    const from = e164(sms.originationNumber); const text = String(sms.messageBody || '').trim().toUpperCase().replace(/[^A-Z]/g, '');
+    await withAudit({ id: 'system:outbox', role: 'system-messaging' }, 'sns', async (c, audit) => {
+      if (!(await c.query('insert into app.inbound_sms (message_id, understood) values ($1, $2) on conflict do nothing', [String(m.MessageId), 'pending'])).rowCount) return; // a retry of one already handled
+      const d = from ? (await c.query(`select d.id, d.recipient, o.ref from app.deliveries d join app.outbox o on o.id = d.outbox_id
+        where d.addr_idx = $1 and d.status = 'sent' and o.channel = 'sms' and d.sent_at > now() - interval '14 days' order by d.sent_at desc limit 1`, [blindIndex(from)])).rows[0] : null;
+      let understood = 'no-match';
+      if (d) {
+        understood = 'unknown';
+        const token = String(d.recipient).startsWith('patient:') ? String(d.recipient).slice(8) : '';
+        if (['C', 'CONFIRM', 'YES', 'Y'].includes(text) && token && String(d.ref || '').startsWith('appts|')) {
+          const ok = (await c.query('select app.confirm_appointment($1, $2) as ok', [token, String(d.ref).slice(6)])).rows[0].ok;
+          understood = ok ? 'confirm' : 'no-match';
+        }
+        audit({ action: 'sms-reply', resource: `outbox-delivery:${d.id}`, patient_token: token, purpose: 'Treatment', detail: understood === 'confirm' ? 'appointment confirmed by text' : 'reply not understood; no change' });
+      } else audit({ action: 'sms-reply', outcome: 'no-match', detail: 'no recent reminder to that number' });
+      await c.query('update app.inbound_sms set understood = $2, matched_delivery = $3 where message_id = $1', [String(m.MessageId), understood, d ? d.id : null]);
+    });
+    return reply.code(200).send({ ok: true });
+  });
   app.get('/api/outbox', async (req: any, reply) => {
     const s = await requireUser(req, reply); if (!s) return;
     if (s.role !== 'admin') return reply.code(403).send({ error: 'Not permitted.' });
@@ -681,7 +722,7 @@ export function build() {
     if (q.code_challenge_method !== 'S256' || !/^[A-Za-z0-9_-]{43,128}$/.test(String(q.code_challenge || ''))) return back('invalid_request', 'PKCE with S256 is required.');
     if (!q.state || String(q.state).length > 256) return back('invalid_request', 'state is required.');
     if (q.aud && String(q.aud).replace(/\/$/, '') !== FHIR_BASE) return back('invalid_request', 'aud does not match this FHIR server.');
-    const scope = narrowScopes(String(q.scope || ''), a.scopes);
+    const scope = narrowScopes(String(q.scope || ''), a.scopes, a.offline === true);
     if (!scope.length) return back('invalid_scope', 'None of the requested scopes is approved for this app.');
     const id = randomBytes(24).toString('base64url');
     await appPool.query("delete from app.smart_requests where decision is null and created_at < now() - interval '15 minutes'");
@@ -707,7 +748,7 @@ export function build() {
       if (!roleFits(a, s.role)) { audit({ action: 'smart-consent', resource: a.name, outcome: 'denied', detail: `role ${s.role}` }); reply.code(403); return { error: 'Your role cannot connect this app.' }; }
       const u = new URL(r.redirect_uri); u.searchParams.set('state', r.state);
       const chosen = Array.isArray(b.scopes) ? r.scope.split(' ').filter((x: string) => b.scopes.includes(x)) : r.scope.split(' ');
-      if (!b.approve || !chosen.length) {
+      if (!b.approve || !chosen.some((x: string) => x !== 'offline_access')) {
         await c.query("update app.smart_requests set decision = 'declined', user_id = $2 where id_hash = $1", [r.id_hash, s.id]);
         audit({ action: 'smart-consent', resource: a.name, outcome: 'declined', detail: 'declined by the user' });
         u.searchParams.set('error', 'access_denied'); return { redirect: u.toString() };
@@ -723,7 +764,8 @@ export function build() {
     const b = req.body || {};
     const err = (code: number, e: string, d: string): [number, any] => [code, { error: e, error_description: d }];
     const send = ([code, body]: [number, any]) => reply.code(code).header('Content-Type', 'application/json').header('Pragma', 'no-cache').send(body);
-    if (b.grant_type !== 'authorization_code') return send(err(400, 'unsupported_grant_type', 'Only authorization_code is supported.'));
+    if (b.grant_type === 'refresh_token') return send(await refresh(req, b));
+    if (b.grant_type !== 'authorization_code') return send(err(400, 'unsupported_grant_type', 'Use authorization_code or refresh_token.'));
     const code = String(b.code || '');
     const out = await withAudit(null, req.ip, async (c, audit): Promise<[number, any]> => {
       const r = code ? (await c.query('select * from app.smart_requests where code_hash = $1 for update', [sessionHash(code)])).rows[0] : null;
@@ -731,6 +773,7 @@ export function build() {
       if (r.code_used_at) { // a replayed code: the first exchange may have been stolen, so end everything it gave out
         await c.query('update app.fhir_tokens set revoked_at = now() where grant_id = $1 and revoked_at is null', [r.grant_id]);
         await c.query('update app.smart_grants set revoked_at = now() where id = $1 and revoked_at is null', [r.grant_id]);
+        await c.query('update app.smart_refresh set revoked_at = now() where grant_id = $1 and revoked_at is null', [r.grant_id]);
         audit({ action: 'smart-token', resource: r.app_id, outcome: 'denied', detail: 'code used twice: grant and its tokens revoked' }); return err(400, 'invalid_grant', 'Code was already used.');
       }
       await c.query('update app.smart_requests set code_used_at = now() where id_hash = $1', [r.id_hash]);
@@ -743,10 +786,46 @@ export function build() {
       const token = newSessionToken();
       await c.query("insert into app.fhir_tokens (token_hash, app_id, user_id, scopes, expires_at, grant_id) values ($1,$2,$3,$4, now() + interval '1 hour', $5)", [sessionHash(token), a.id, u.id, r.granted_scope, r.grant_id]);
       audit({ action: 'smart-token', resource: a.name, detail: `token for ${u.id}: ${r.granted_scope}` });
-      return [200, { access_token: token, token_type: 'Bearer', expires_in: 3600, scope: r.granted_scope, ...(u.role === 'patient' ? { patient: u.patient_id } : {}) }];
+      const rt = r.granted_scope.split(' ').includes('offline_access') ? await newRefresh(c, r.grant_id, u.id, a.id, r.granted_scope, null) : null;
+      return [200, { access_token: token, token_type: 'Bearer', expires_in: 3600, scope: r.granted_scope, ...(rt ? { refresh_token: rt } : {}), ...(u.role === 'patient' ? { patient: u.patient_id } : {}) }];
     });
     return send(out); // sent only after the audit rows are committed
   });
+  /* Refresh tokens (Phase 7): at most 30 days from the approval, swapped on every use */
+  async function newRefresh(c: any, grantId: number, userId: string, appId: string, scopes: string, expires: Date | null) {
+    const t = newSessionToken();
+    await c.query(`insert into app.smart_refresh (token_hash, grant_id, user_id, app_id, scopes, expires_at) values ($1,$2,$3,$4,$5, coalesce($6::timestamptz, now() + interval '30 days'))`, [sessionHash(t), grantId, userId, appId, scopes, expires]);
+    return t;
+  }
+  async function refresh(req: any, b: any): Promise<[number, any]> {
+    const bad = (d: string): [number, any] => [400, { error: 'invalid_grant', error_description: d }];
+    return withAudit(null, req.ip, async (c, audit) => {
+      const r = b.refresh_token ? (await c.query('select rt.*, g.revoked_at as grant_revoked from app.smart_refresh rt join app.smart_grants g on g.id = rt.grant_id where rt.token_hash = $1 for update of rt', [sessionHash(String(b.refresh_token))])).rows[0] : null;
+      if (!r) { audit({ action: 'smart-refresh', outcome: 'denied', detail: 'unknown refresh token' }); return bad('Refresh token is invalid.'); }
+      if (r.used_at) { // a spent token again: it may have been stolen, so end the whole connection
+        await c.query('update app.smart_grants set revoked_at = now() where id = $1 and revoked_at is null', [r.grant_id]);
+        await c.query('update app.fhir_tokens set revoked_at = now() where grant_id = $1 and revoked_at is null', [r.grant_id]);
+        await c.query('update app.smart_refresh set revoked_at = now() where grant_id = $1 and revoked_at is null', [r.grant_id]);
+        audit({ action: 'smart-refresh', resource: r.app_id, outcome: 'denied', detail: 'refresh token used twice: connection revoked' }); return bad('Refresh token was already used.');
+      }
+      if (r.revoked_at || r.grant_revoked || new Date(r.expires_at) < new Date()) { audit({ action: 'smart-refresh', resource: r.app_id, outcome: 'denied', detail: 'refresh token revoked or expired' }); return bad('Refresh token is revoked or expired. Connect the app again.'); }
+      if (b.client_id !== r.app_id) { audit({ action: 'smart-refresh', resource: r.app_id, outcome: 'denied', detail: 'client mismatch' }); return bad('Client does not match.'); }
+      const a = (await interopApps(c)).find((x: any) => x.id === r.app_id);
+      const u = (await c.query('select id, role, patient_id, status from app.users where id = $1', [r.user_id])).rows[0];
+      if (!a || !/^Approved/.test(a.status) || a.offline !== true || !u || u.status !== 'active') { audit({ action: 'smart-refresh', resource: r.app_id, outcome: 'denied', detail: 'app or account no longer active' }); return bad('The account or the app is no longer active.'); }
+      // a narrower scope may be asked for; never a wider one
+      const asked = b.scope ? String(b.scope).split(/\s+/).filter(Boolean) : null;
+      const have = r.scopes.split(' ');
+      if (asked && asked.some((x) => !have.includes(x))) return [400, { error: 'invalid_scope', error_description: 'A refresh cannot widen the scopes.' }];
+      const scopes = (asked || have).join(' ');
+      await c.query('update app.smart_refresh set used_at = now() where token_hash = $1', [r.token_hash]);
+      const token = newSessionToken();
+      await c.query("insert into app.fhir_tokens (token_hash, app_id, user_id, scopes, expires_at, grant_id) values ($1,$2,$3,$4, now() + interval '1 hour', $5)", [sessionHash(token), a.id, u.id, scopes, r.grant_id]);
+      const next = scopes.split(' ').includes('offline_access') ? await newRefresh(c, r.grant_id, u.id, a.id, scopes, r.expires_at) : null;
+      audit({ action: 'smart-refresh', resource: a.name, detail: `token for ${u.id}: ${scopes}` });
+      return [200, { access_token: token, token_type: 'Bearer', expires_in: 3600, scope: scopes, ...(next ? { refresh_token: next } : {}), ...(u.role === 'patient' ? { patient: u.patient_id } : {}) }];
+    });
+  }
   /* Connected apps: what this user has approved, and revoking it */
   app.get('/api/smart/grants', async (req: any, reply) => {
     const s = await requireUser(req, reply); if (!s) return;
@@ -763,6 +842,7 @@ export function build() {
       const g = (await c.query('update app.smart_grants set revoked_at = now() where id = $1 and user_id = $2 and revoked_at is null returning app_id', [Number(req.params.id) || 0, s.id])).rows[0];
       if (!g) { reply.code(404); return { error: 'No such connection.' }; }
       const n = (await c.query('update app.fhir_tokens set revoked_at = now() where grant_id = $1 and revoked_at is null', [Number(req.params.id)])).rowCount;
+      await c.query('update app.smart_refresh set revoked_at = now() where grant_id = $1 and revoked_at is null', [Number(req.params.id)]);
       audit({ action: 'smart-revoke', resource: g.app_id, detail: `${n} token(s) ended` });
       return { ok: true };
     });
@@ -805,7 +885,10 @@ export function build() {
   async function exportKickoff(req: any, reply: any) {
     const k = await fhirCaller(req, reply); if (!k) return;
     if (!/respond-async/.test(String(req.headers.prefer || ''))) return fhirSend(reply, outcome('invalid', 'Bulk export needs the header Prefer: respond-async.'), 400);
-    if (req.query._since) return fhirSend(reply, outcome('not-supported', '_since is not supported: every export is complete as of its transactionTime.'), 400);
+    // _since (Phase 7): patients whose record changed after that moment; for each, all their resources
+    // (Tessera tracks changes per patient record, not per derived resource)
+    let since: Date | null = null;
+    if (req.query._since) { since = new Date(String(req.query._since)); if (isNaN(+since) || +since > Date.now()) return fhirSend(reply, outcome('invalid', '_since must be a past instant, e.g. 2026-11-01T00:00:00Z.'), 400); }
     if (req.query._outputFormat && !/^(application\/fhir\+ndjson|application\/ndjson|ndjson)$/.test(String(req.query._outputFormat))) return fhirSend(reply, outcome('not-supported', 'Only NDJSON output is supported.'), 400);
     const asked = req.query._type ? String(req.query._type).split(',').map((x) => x.trim()).filter(Boolean) : [...FHIR_TYPES];
     const unknown = asked.filter((t) => !(FHIR_TYPES as readonly string[]).includes(t));
@@ -821,16 +904,17 @@ export function build() {
       await c.query('insert into app.export_jobs (id_hash, user_id, app, types, request_url, key_wrapped) values ($1,$2,$3,$4,$5,$6)', [sessionHash(id), k.s.id, k.app, types.join(','), FHIR_BASE + String(req.url).replace(/^\/fhir\/r4/, ''), kms.wrap(dek)]);
       audit({ action: 'fhir-export-request', resource: types.join(','), purpose: PURPOSE[k.s.role], detail: k.app });
     });
-    setImmediate(() => { runExport(id, k, types, dek).catch((e) => logLine({ msg: 'export failed', error: (e as Error).message })); });
+    setImmediate(() => { runExport(id, k, types, dek, since).catch((e) => logLine({ msg: 'export failed', error: (e as Error).message })); });
     reply.header('Content-Location', `${FHIR_BASE}/$export-status/${id}`);
     return fhirSend(reply, info('Export started. Poll the Content-Location address.'), 202);
   }
-  async function runExport(id: string, k: any, types: string[], dek: Buffer) {
+  async function runExport(id: string, k: any, types: string[], dek: Buffer, since: Date | null = null) {
     const h = sessionHash(id);
     try {
       await withAudit(actor(k.s), 'bulk-export', async (c, audit) => {
         const tx = (await c.query('select now() as n')).rows[0].n;
-        let pids: string[] = (await c.query('select id from app.patients order by id')).rows.map((r: any) => r.id); // row-level security decides
+        let pids: string[] = (await c.query(`select p.id from app.patients p where $1::timestamptz is null or p.updated_at > $1
+          or exists (select 1 from app.records r where r.patient_id = p.id and r.updated_at > $1) order by p.id`, [since])).rows.map((r: any) => r.id); // row-level security decides
         if (k.s.role === 'patient') pids = pids.filter((p) => p === k.s.patient_id);
         const recs = (await loadRecords(c, k.s, pids, false)).records;
         const by = new Map<string, any[]>(types.map((t) => [t, []]));
@@ -998,6 +1082,10 @@ export function build() {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
+  // The database says what it is (migration 020): a staging configuration never serves a production
+  // database, nor the other way round
+  const marked = (await appPool.query('select kind from public.deployment').catch(() => ({ rows: [] as any[] }))).rows[0]?.kind;
+  if (marked && marked !== env.DEPLOYMENT) { console.error(`This database is marked ${marked}; these settings say ${env.DEPLOYMENT}. Refusing to start.`); process.exit(1); }
   const app = build();
   await app.listen({ port: env.API_PORT, host: env.LISTEN_HOST }); // 0.0.0.0 in the container, behind the load balancer
   // Signed write-once checkpoint of the audit chain every 5 minutes

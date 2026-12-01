@@ -42,7 +42,7 @@ with sync_playwright() as pw:
     page.wait_for_selector('.e-msg'); check('not right' in page.inner_text('.e-msg'), 'wrong authenticator code refused')
     page.fill('#lg-code', totp(CREDS['elena.cardio']['totpSecret'])); page.click('form[data-form="live-mfa"] button[type=submit]')
     page.wait_for_selector('.shell', timeout=8000)
-    check('Live mode' in page.inner_text('.content'), 'signed in; live banner on home')
+    check('Connected to the Tessera service' in page.inner_text('.content'), 'signed in; live banner on home')
     ls = page.evaluate('JSON.stringify(localStorage) + JSON.stringify(sessionStorage)')
     check('Malhotra' not in ls and 'tessera-state' not in ls, 'nothing about patients in browser storage')
     page.goto(URL + '#patients'); page.wait_for_selector('.shell'); page.wait_for_timeout(300)
@@ -138,7 +138,7 @@ with sync_playwright() as pw:
         for r in routes:
             page.goto(URL + '#' + r); page.wait_for_timeout(120)
             if len(errors) > before: print('  error on', user, r, errors[-1][:160]); before = len(errors)
-            if 'Not connected yet' in page.inner_text('#app'): nc.append(f'{user}:{r}')
+            if 'Could not open this page' in page.inner_text('#app'): nc.append(f'{user}:{r}')
         check(True, f'crawled {len(routes)} pages as {user}')
         signout(page)
     check(not nc, f'every page is on the API (not connected: {nc})')

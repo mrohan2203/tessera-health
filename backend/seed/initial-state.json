@@ -1242,6 +1242,7 @@
 "id": "APP-1",
 "kind": "Patient-facing (SMART)",
 "name": "Bayview Patient App",
+"offline": true,
 "redirect": [
 "https://patient-app.bayview.example/callback",
 "http://localhost:9750/callback"

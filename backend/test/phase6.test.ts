@@ -241,7 +241,7 @@ const ndjson = (body: string) => body.trim().split('\n').map((l) => JSON.parse(l
 test('bulk export: async kick-off, manifest, NDJSON files limited to what the caller can read, one audit row per patient', async () => {
   const ck = { cookie: await as('elena.cardio') };
   assert.equal((await app.inject({ method: 'GET', url: '/fhir/r4/Patient/$export', headers: ck })).statusCode, 400, 'ran without Prefer: respond-async');
-  assert.equal((await kick(ck, '/fhir/r4/Patient/$export?_since=2020-01-01')).statusCode, 400);
+  assert.equal((await kick(ck, '/fhir/r4/Patient/$export?_since=not-a-date')).statusCode, 400);
   assert.equal((await kick(ck, '/fhir/r4/Patient/$export?_type=Claim')).statusCode, 400);
   const before = await audits('fhir-export');
   const k = await kick(ck, '/fhir/r4/Patient/$export?_type=Patient,Condition,Observation');

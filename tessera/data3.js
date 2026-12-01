@@ -88,7 +88,7 @@ ALLERGIES
     base: 'https://fhir.bayview.example/r4',
     uscdi: [['Patient demographics', true], ['Allergies and intolerances', true], ['Problems', true], ['Medications', true], ['Laboratory', true], ['Vital signs', true], ['Clinical notes', true], ['Procedures', true], ['Immunizations', false], ['Care team members', true], ['Goals and health concerns', false], ['Health insurance information', true]],
     apps: [
-      { id: 'APP-1', name: 'Bayview Patient App', kind: 'Patient-facing (SMART)', scopes: 'patient/*.read', status: 'Approved', redirect: ['https://patient-app.bayview.example/callback', 'http://localhost:9750/callback'] },
+      { id: 'APP-1', name: 'Bayview Patient App', kind: 'Patient-facing (SMART)', scopes: 'patient/*.read', status: 'Approved', offline: true, redirect: ['https://patient-app.bayview.example/callback', 'http://localhost:9750/callback'] },
       { id: 'APP-2', name: 'Cardiac risk calculator', kind: 'Clinician (SMART EHR launch)', scopes: 'user/Observation.read user/Patient.read', status: 'Approved', redirect: ['https://cardiac-risk.example.org/smart/callback', 'http://localhost:9750/callback'] },
       { id: 'APP-3', name: 'Third-party wellness app', kind: 'Patient-facing (SMART)', scopes: 'patient/*.read', status: 'Pending security review', redirect: ['https://wellness.example.com/oauth/callback'] }
     ],

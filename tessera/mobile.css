@@ -215,3 +215,9 @@ html.m .m-bento .tile b{font-size:34px}
 :root[data-theme="dark"] :is(.m-badge.crit,.m-dot){color:#1b0503}
 .m-badge{background:var(--t1)}
 
+
+/* Staging ribbon (Phase 7): sticky bars sit below it */
+html.is-staging:not(.m) .rail, html.is-staging:not(.m) .topbar, html.is-staging .rr-global{top:23px}
+html.is-staging .rail{height:calc(100vh - 23px)}
+html.is-staging.m .m-bar{top:calc(env(safe-area-inset-top,0px) + 23px)}
+html.is-staging.m .tabs{top:calc(52px + env(safe-area-inset-top,0px) + 23px)}

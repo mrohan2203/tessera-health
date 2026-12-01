@@ -151,21 +151,43 @@
   VIEWS.interop = () => {
     const x = S().interop; const q = S().audit.filter((e) => e.action === 'hie-query').length;
     const us = x.uscdi.map(([n, ok]) => `<tr><td>${esc(n)}</td><td>${ok ? pill('ok', 'Exposed') : pill('warn', 'Gap')}</td></tr>`);
-    const apps = x.apps.map((a) => `<tr><td><b>${esc(a.name)}</b><span class="sub">${esc(a.kind)}</span></td><td class="mono" style="font-size:12px">${esc(a.scopes)}${(a.redirect || []).map((x) => `<span class="sub">→ ${esc(x)}</span>`).join('')}</td><td>${statePill(/Approved/.test(a.status) ? 'Approved' : /Revoked/.test(a.status) ? 'Denied' : 'Pending')}<span class="sub">${esc(a.status)}</span></td><td>${/Pending/.test(a.status) ? `<button class="btn small primary" data-act="app-ok" data-id="${a.id}">Approve</button> ` : ''}${/Approved|Pending/.test(a.status) ? `<button class="btn small danger" data-act="app-revoke" data-id="${a.id}">Revoke</button>` : ''}</td></tr>`);
+    const apps = x.apps.map((a) => `<tr><td><b>${esc(a.name)}</b><span class="sub">${esc(a.kind)}</span></td><td class="mono" style="font-size:12px">${esc(a.scopes)}${a.offline ? '<span class="sub">May stay connected up to 30 days</span>' : ''}${(a.redirect || []).map((x) => `<span class="sub">→ ${esc(x)}</span>`).join('')}</td><td>${statePill(/Approved/.test(a.status) ? 'Approved' : /Revoked/.test(a.status) ? 'Denied' : 'Pending')}<span class="sub">${esc(a.status)}</span></td><td>${/Pending/.test(a.status) ? (a.registeredBy && a.registeredBy === me().id ? `${pill('warn', 'Another administrator approves')} ` : `<button class="btn small primary" data-act="app-ok" data-id="${a.id}">Approve</button> `) : ''}${/Approved|Pending/.test(a.status) ? `<button class="btn small danger" data-act="app-revoke" data-id="${a.id}">Revoke</button>` : ''}</td></tr>`);
     const jobs = x.jobs.map((j) => `<tr><td><b>${esc(j.kind)}</b><span class="sub">${esc(j.resources)}</span></td><td>${esc(j.when)}</td><td>${statePill(j.status === 'Completed' ? 'Completed' : 'Scheduled')}</td><td>${j.status !== 'Completed' ? `<button class="btn small" data-act="job-run" data-id="${j.id}">Run now</button>` : ''}</td></tr>`);
     return { title: 'Data exchange', sub: 'US interoperability: FHIR R4, SMART on FHIR, USCDI, TEFCA · replaces Olir One\'s ABDM (India) module', body:
       tiles([['R4', 'FHIR version'], [x.uscdi.filter((u) => u[1]).length + '/' + x.uscdi.length, 'USCDI v3 classes exposed'], [x.apps.filter((a) => /Approved/.test(a.status)).length, 'SMART apps approved'], [q, 'Network queries (this demo)']]) +
       `<div class="grid-2">${panel('FHIR endpoint', `<dl class="kv" style="margin:0"><div><dt>Base URL</dt><dd class="mono" style="margin:0;font-size:12px">${esc(x.base)}</dd></div><div><dt>Authorization</dt><dd style="margin:0">SMART on FHIR (OAuth 2.0, PKCE)</dd></div><div><dt>Patient Access API</dt><dd style="margin:0">${pill('ok', 'Enabled')} CMS-9115-F</dd></div><div><dt>TEFCA</dt><dd style="margin:0">${pill('warn', 'QHIN onboarding (simulated)')}</dd></div></dl><p class="kpi-note">Every API read is written to the same audit log as screen access, with the app as the actor. Information-blocking exceptions (21st Century Cures Act) are recorded per request.</p>`)}
       ${panel('USCDI v3 coverage', table(['Data class', 'Status'], us), '', true)}</div>` +
-      panel('SMART on FHIR apps', table(['App', 'Scopes and return addresses', 'Status', ''], apps), '<span class="kpi-note">New apps need a security review before patients can connect them</span>', true) +
+      panel('SMART on FHIR apps', table(['App', 'Scopes and return addresses', 'Status', ''], apps), '<span class="kpi-note">New apps need a security review, and a second administrator approves them</span> <button class="btn small primary" data-act="app-new">Register an app…</button>', true) +
       panel('Bulk and payer exchange', table(['Job', 'When', 'Status', ''], jobs), '', true) };
   };
   Object.assign(ACT, {
-    'app-ok': (d) => { const a = S().interop.apps.find((x) => x.id === d.id); a.status = 'Approved'; audit('smart-app-approve', { resource: a.name }); save(); render(); },
+    'app-new': () => {
+      const types = [['*', 'Everything'], ['Patient', 'Demographics'], ['Observation', 'Results and vitals'], ['Condition', 'Problems'], ['AllergyIntolerance', 'Allergies'], ['MedicationRequest', 'Medications'], ['DocumentReference', 'Notes']];
+      openModal({ title: 'Register a SMART app', form: 'app-new', submit: 'Register for review', body: `
+        <div class="field"><label for="an">App name</label><input id="an" name="name" required maxlength="80" autocomplete="off"></div>
+        <div class="field"><label for="ak">Who uses it</label><select id="ak" name="kind" required><option value="patient">Patients (reads their own record)</option><option value="user">Clinicians (reads what the signed-in clinician may see)</option></select></div>
+        <fieldset class="field app-scopes"><legend>What it may read</legend>${types.map(([t, l]) => `<label><input type="checkbox" name="t-${t}"> ${esc(l)}</label>`).join('')}</fieldset>
+        <div class="field"><label class="check"><input type="checkbox" name="offline"> May stay connected for up to 30 days (refresh tokens; each user still chooses)</label></div>
+        <div class="field"><label for="ar">Return addresses</label><textarea id="ar" name="redirect" required rows="3" placeholder="https://app.example.com/callback"></textarea><small>One per line, exactly as the app sends them. https only (http://localhost for apps on this device).</small></div>` });
+    },
+    'app-ok': (d) => { const a = S().interop.apps.find((x) => x.id === d.id); if (a.registeredBy && a.registeredBy === me().id) { toast('Another administrator approves an app you registered.'); return; } a.status = 'Approved'; a.reviewedBy = me().id; a.reviewedAt = new Date().toISOString(); audit('smart-app-approve', { resource: a.name }); save(); render(); },
     'app-revoke': (d) => { const a = S().interop.apps.find((x) => x.id === d.id); a.status = 'Revoked: tokens invalidated'; audit('smart-app-revoke', { resource: a.name }); save(); render(); toast(`${a.name} revoked. Its access tokens no longer work.`); },
     'job-run': (d) => { const j = S().interop.jobs.find((x) => x.id === d.id); j.status = 'Completed'; j.when = 'Just now'; audit('bulk-export', { resource: j.kind }); save(); render(); }
   });
 
+  FORMS['app-new'] = (f) => {
+    const ctxt = f.kind === 'user' ? 'user' : 'patient';
+    const picked = Object.keys(f).filter((k) => k.startsWith('t-')).map((k) => k.slice(2));
+    const types = picked.includes('*') ? ['*'] : picked;
+    if (!types.length) { toast('Tick at least one thing the app may read.'); return; }
+    const redirect = String(f.redirect || '').split(/\s+/).map((x) => x.trim()).filter(Boolean);
+    const bad = redirect.find((r) => { try { const u = new URL(r); return !(u.protocol === 'https:' || (u.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(u.hostname))) || u.hash; } catch (e) { return true; } });
+    if (!redirect.length || redirect.length > 5 || bad) { toast(bad ? `Not a valid return address: ${bad}` : 'Give one to five return addresses.'); return; }
+    const list = S().interop.apps;
+    const id = 'APP-' + (T.store && T.store.live ? Math.random().toString(36).slice(2, 8).toUpperCase() : String(list.length + 1));
+    list.push({ id, name: String(f.name).trim(), kind: ctxt === 'user' ? 'Clinician (SMART)' : 'Patient-facing (SMART)', scopes: types.map((t) => `${ctxt}/${t}.read`).join(' '), offline: !!f.offline, redirect, status: 'Pending security review', registeredBy: me().id, registeredAt: new Date().toISOString() });
+    audit('smart-app-register', { resource: String(f.name).trim() }); UI.modal = null; save(); render(); toast('Registered. Another administrator approves it after the security review.');
+  };
   Object.assign(T.counts, { interop: () => { const n = S().interop.apps.filter((a) => /Pending/.test(a.status)).length; return n ? `<span class="count">${n}</span>` : ''; } });
 
   /* ======================= SMART consent and connected apps (Phase 6) =======================

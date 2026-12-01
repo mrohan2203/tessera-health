@@ -108,7 +108,7 @@ const LABEL: Record<string, string> = { Patient: 'demographics (name, date of bi
 const parse = (s: string) => { const m = /^(patient|user)\/(\*|[A-Za-z]+)\.(read|rs|\*)$/.exec(s); return m && (m[2] === '*' || (FHIR_TYPES as readonly string[]).includes(m[2])) ? { ctx: m[1], type: m[2] } : null; };
 /* What the app asked for, kept only where the administrator approved it; SMART v2 ".rs" reads as ".read".
    Anything else (launch/patient, openid, fhirUser, offline_access, writes) is not granted. */
-export function narrowScopes(requested: string, approved: string): string[] {
+export function narrowScopes(requested: string, approved: string, offline = false): string[] {
   const ok = String(approved || '').split(/\s+/).map(parse).filter(Boolean) as { ctx: string; type: string }[];
   const out: string[] = [];
   for (const s of String(requested || '').split(/\s+/)) {
@@ -116,10 +116,13 @@ export function narrowScopes(requested: string, approved: string): string[] {
     if (!ok.some((a) => a.ctx === p.ctx && (a.type === '*' || a.type === p.type))) continue;
     const norm = `${p.ctx}/${p.type}.read`; if (!out.includes(norm)) out.push(norm);
   }
+  // Staying connected (refresh tokens) only for apps the hospital allowed it, and only alongside data scopes
+  if (offline && out.length && /(^|\s)(offline_access|online_access)(\s|$)/.test(String(requested || ''))) out.push('offline_access');
   return out;
 }
 /* Plain-language line for the consent screen */
 export function describeScope(s: string) {
+  if (s === 'offline_access') return 'Stay connected for up to 30 days without asking you again';
   const p = parse(s); if (!p) return s;
   if (p.type === '*') return p.ctx === 'patient' ? 'Read your whole health record: details, results, problems, allergies, medications and notes' : 'Read the whole record of patients you are allowed to see';
   return p.ctx === 'patient' ? `Read your ${LABEL[p.type]}` : `Read ${LABEL[p.type]} for patients you are allowed to see`;
@@ -127,9 +130,9 @@ export function describeScope(s: string) {
 export function smartConfiguration(api: string) {
   return {
     issuer: api, authorization_endpoint: `${api}/api/smart/authorize`, token_endpoint: `${api}/api/smart/token`,
-    grant_types_supported: ['authorization_code'], response_types_supported: ['code'], code_challenge_methods_supported: ['S256'],
+    grant_types_supported: ['authorization_code', 'refresh_token'], response_types_supported: ['code'], code_challenge_methods_supported: ['S256'],
     token_endpoint_auth_methods_supported: ['none'],
-    scopes_supported: ['patient/*.read', 'user/*.read', ...FHIR_TYPES.flatMap((t) => [`patient/${t}.read`, `user/${t}.read`])],
+    scopes_supported: ['offline_access', 'patient/*.read', 'user/*.read', ...FHIR_TYPES.flatMap((t) => [`patient/${t}.read`, `user/${t}.read`])],
     capabilities: ['launch-standalone', 'client-public', 'context-standalone-patient', 'permission-patient', 'permission-user', 'permission-v1'],
   };
 }

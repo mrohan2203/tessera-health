@@ -34,6 +34,8 @@ export const env = {
   API_PORT: +get('API_PORT', '8787'),
   APP_ORIGIN: get('APP_ORIGIN', 'http://localhost:8765'),
   PRODUCTION: PROD,
+  // Phase 7: what kind of deployment (NODE_ENV=production covers both; staging may hold synthetic data only)
+  DEPLOYMENT: PROD ? get('DEPLOYMENT', 'production') : 'development',
   IDLE_MINUTES: +get('IDLE_MINUTES', '15'),
   BTG_HOURS: +get('BTG_HOURS', '4'),
   // Development only: lets automated tests sign the same account in several times within 30 seconds.
@@ -56,12 +58,14 @@ export const env = {
   OUTBOX_TRANSPORT: get('OUTBOX_TRANSPORT', PROD ? 'off' : 'log'),
   OUTBOX_EMAIL_FROM: get('OUTBOX_EMAIL_FROM', ''),          // a verified SES identity, e.g. tessera@notify.example.org
   OUTBOX_SES_CONFIG_SET: get('OUTBOX_SES_CONFIG_SET', ''),
+  SMS_INBOUND_TOPIC_ARN: get('SMS_INBOUND_TOPIC_ARN', ''),   // SNS topic for replies to texts (Phase 7); empty refuses every inbound post
   AUDIT_SIGNING_KMS_KEY: get('AUDIT_SIGNING_KMS_KEY', ''),     // asymmetric KMS key (ECC P-256) that signs checkpoints in production
 };
 
 if (!['log', 'aws', 'off'].includes(env.OUTBOX_TRANSPORT)) throw new Error('OUTBOX_TRANSPORT must be log, aws or off');
 if (env.OUTBOX_TRANSPORT === 'aws' && !env.OUTBOX_EMAIL_FROM) throw new Error('OUTBOX_TRANSPORT=aws needs OUTBOX_EMAIL_FROM');
 if (env.PRODUCTION) {
+  if (!['production', 'staging'].includes(env.DEPLOYMENT)) throw new Error('DEPLOYMENT must be production or staging');
   if (env.OUTBOX_TRANSPORT === 'log') throw new Error('production cannot use the log transport for messages: set OUTBOX_TRANSPORT to aws or off');
   if (!env.PGSSL) throw new Error('production needs PGSSL=1 (TLS to the database)');
   if (!env.WORM_BUCKET) throw new Error('production needs WORM_BUCKET (write-once audit checkpoints)');

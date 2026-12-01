@@ -19,7 +19,63 @@ The prototype enforces its security rules in the browser. This folder holds the 
 | 5a · Hardening | Identity provider, rate limits, single-use codes, write-once audit, key rotation, backup and restore drill, monitoring, security probe, load test, threat model | **Done** (local) |
 | 5b · Deployment | AWS us-west-2: ECS Fargate, RDS, KMS, S3 Object Lock, WAF, CloudFront, CloudWatch, CloudTrail, AWS Backup | **Ready to deploy** (written and validated; not applied) |
 | 6 · Remaining code gaps | KMS-signed audit checkpoints, outbox delivery (SES/SNS), SMART consent screen, FHIR bulk export, live iPhone build | **Done** (local; messaging off until BAAs) |
-| After 6 | Apply to AWS, BAAs, independent penetration test, formal HIPAA risk analysis, App Store distribution | Open (needs you) |
+| 7 · Before staging | Staging mode, SMART app registration, shared rate limits, refresh tokens, `_since` exports, SMS replies, live-mode wording | **Done** (local) |
+| After 7 | Staging deployment, then production: BAAs, independent penetration test, formal HIPAA risk analysis, App Store distribution | Open (needs you) |
+
+## Phase 7: ready for staging
+
+### Staging mode (migration 020, [`src/synthetic.ts`](src/synthetic.ts))
+
+- **A staging stack** (`env = "staging"` in Terraform, so `DEPLOYMENT=staging`) runs with every production safeguard and may hold synthetic patients.
+- **The database is marked once**, by the first migration, as development, staging or production.
+- **Two refusals keep them apart:** the API will not start against a database marked differently from its settings, and the seed runs only when both the settings and the database say staging.
+- **Synthetic data in the image:** the container carries the dataset as `seed/synthetic.json` (built by `scripts/bundle-seed.ts`). A test fails if it drifts from the web app's data.
+- **A ribbon** reading "Staging · synthetic patients only" shows on every screen.
+
+### Registering SMART apps
+
+- **The form:** administrators register an app with Register an app…, giving its name, who uses it, what it may read, its return addresses, and whether it may stay connected.
+- **What the server checks:**
+  - A new app starts pending, under the registering administrator's own name.
+  - A second administrator approves it.
+  - Read scopes only, and in one context (patient or clinician), not both.
+  - One to five return addresses: https, or http only for this device's loopback (native apps), with no fragment.
+  - Changing scopes, addresses or staying connected sends the app back to review.
+  - Apps are revoked, never removed.
+
+### Rate limits shared by every instance (migration 021)
+
+- **Shared:** token buckets live in an unlogged Postgres table and are refilled and spent in one atomic statement, so two instances enforce one limit together.
+- **If the database cannot answer:** each instance limits on its own for 30 seconds, then tries the shared buckets again.
+
+### SMART refresh tokens and `_since` exports (migration 022)
+
+- **Who gets refresh tokens:** apps the hospital allowed to stay connected, and only when the user keeps "Stay connected for up to 30 days" ticked on the consent screen.
+- **How they work:** each use swaps the token for a new one, and no refresh can widen the scopes. Presenting a spent token again revokes the whole connection, and Disconnect ends refresh tokens too.
+- **`_since` exports:** they include patients whose record or directory row changed after that moment, with all of each patient's resources. A patient's `updated_at` is kept by a trigger.
+
+### Replies to texts (migration 023, [`src/sns.ts`](src/sns.ts))
+
+- **How replies arrive:** AWS End User Messaging publishes replies to an SNS topic, which posts them to `POST /api/sms/inbound`.
+- **Checks before acting:** the message must be signed by SNS (certificate served by `sns.<region>.amazonaws.com`, signature over the SNS fields), for our topic, and less than an hour old. A retry is recognised by its message id.
+- **A reply of C** (or CONFIRM, YES, Y) confirms the appointment the latest reminder to that number was about.
+- **How a reply is matched:** each sent SMS keeps only a keyed hash of its number, never the number.
+- **Where the confirmation goes:** it is kept apart from the encrypted appointment, visible under the same row-level security, and shown at the front desk as "Confirmed by text". Every reply is audited, without the number or the text.
+
+### Live mode wording
+
+- **Home banner:** now reads "Connected to the Tessera service", replacing the old "until Phase 4" text.
+- **Footer:** says the page updates every 15 seconds, instead of "data stays on this device".
+- **Error page:** a page that fails to build says so plainly.
+
+### Verified
+
+- **Backend tests:** 90 of 90, including 7 new Phase 7 tests (`phase7.test.ts`):
+  - a real database marked production refuses the seed and the server;
+  - two in-process instances share one limit;
+  - refresh replay;
+  - a `_since` export of one changed patient;
+  - SNS messages signed with a test certificate, plus forged, wrong-topic and foreign-certificate messages.
 
 ## Phase 6: the remaining code gaps
 

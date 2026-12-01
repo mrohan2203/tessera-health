@@ -34,7 +34,7 @@ resource "aws_kms_key" "data" {
       { Sid    = "CloudWatchLogs", Effect = "Allow", Principal = { Service = "logs.${var.region}.amazonaws.com" },
         Action = ["kms:Encrypt*", "kms:Decrypt*", "kms:ReEncrypt*", "kms:GenerateDataKey*", "kms:Describe*"], Resource = "*",
       Condition = { ArnLike = { "kms:EncryptionContext:aws:logs:arn" = "arn:aws:logs:${var.region}:${local.account}:*" } } },
-      { Sid = "AlarmsAndTrail", Effect = "Allow", Principal = { Service = ["sns.amazonaws.com", "cloudwatch.amazonaws.com", "cloudtrail.amazonaws.com"] },
+      { Sid = "AlarmsAndTrail", Effect = "Allow", Principal = { Service = ["sns.amazonaws.com", "cloudwatch.amazonaws.com", "cloudtrail.amazonaws.com", "sms-voice.amazonaws.com"] },
       Action = ["kms:GenerateDataKey*", "kms:Decrypt"], Resource = "*" },
     ]
   })

@@ -217,6 +217,41 @@ export async function check(coll: Coll, next: any, ctx: Ctx) {
       if (ctx.key === 'btgHours' && !(Number(next) >= 1 && Number(next) <= 12)) no('Break-the-glass grants last 1 to 12 hours.');
       return;
     }
+    case 'interop': {
+      if (ctx.key !== 'apps') return;
+      /* SMART apps (Phase 7). An app is registered as pending; a second administrator approves it after the
+         security review; changing an approved app's scopes or return addresses sends it back to review;
+         apps are revoked, never removed. */
+      if (!Array.isArray(next) || next.length > 200) no('Bad app list.');
+      const prev = new Map<string, any>((Array.isArray(old) ? old : []).map((a: any) => [a.id, a]));
+      const ids = new Set<string>();
+      for (const a of next) {
+        if (!a || !/^APP-[A-Z0-9-]{1,20}$/.test(String(a.id)) || ids.has(a.id)) no('Each app needs its own id.'); ids.add(a.id);
+        if (typeof a.name !== 'string' || !a.name.trim() || a.name.length > 80) no('Give the app a name (up to 80 characters).');
+        const scopes = String(a.scopes || '').split(/\s+/).filter(Boolean);
+        if (!scopes.length || scopes.some((x) => !/^(patient|user)\/(\*|Patient|Observation|Condition|AllergyIntolerance|MedicationRequest|DocumentReference)\.read$/.test(x))) no('Scopes must be read scopes such as patient/*.read or user/Observation.read.');
+        if (new Set(scopes.map((x) => x.split('/')[0])).size > 1) no('An app is either patient-facing (patient/ scopes) or for clinicians (user/ scopes), not both.');
+        const red = Array.isArray(a.redirect) ? a.redirect : [];
+        if (!red.length || red.length > 5) no('Give one to five return addresses.');
+        for (const r of red) {
+          let u: URL; try { u = new URL(String(r)); } catch { no(`Not an address: ${String(r).slice(0, 60)}`); throw 0; }
+          const loop = u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname); // native apps (RFC 8252)
+          if (!(u.protocol === 'https:' || loop) || u.hash || u.username || u.password || String(r).length > 300) no(`Return addresses must be https (or http on this device for native apps), with no #fragment: ${String(r).slice(0, 60)}`);
+        }
+        const o = prev.get(a.id);
+        if (!o) { if (!/^Pending/.test(a.status)) no('A new app starts as pending security review.'); if (a.registeredBy !== ctx.userId) no('Register an app under your own name.', 403); continue; }
+        if (/^Revoked/.test(o.status) && !/^Revoked/.test(a.status)) no('A revoked app stays revoked. Register it again for a new review.');
+        if (a.offline !== undefined && typeof a.offline !== 'boolean') no('Bad offline setting.');
+        const changed = !same(o.scopes, a.scopes) || !same(o.redirect, a.redirect) || !same(!!o.offline, !!a.offline);
+        if (changed && /^Approved/.test(a.status)) no('Changing scopes, return addresses or staying connected sends the app back to security review.');
+        if (/^Approved/.test(a.status) && !/^Approved/.test(o.status)) {
+          if (o.registeredBy && o.registeredBy === ctx.userId) no('Separation of duties: another administrator approves an app you registered.', 403);
+          if (a.reviewedBy !== ctx.userId) no('The approval is recorded under your own name.');
+        }
+      }
+      for (const id of prev.keys()) if (!ids.has(id)) no('Apps are revoked, not removed.');
+      return;
+    }
     case 'supportReq': {
       if (!old) { only(role, ['platform'], 'request support access'); if (next.status !== 'pending' || next.by !== ctx.userId) no('A request starts as pending, under your name.'); return; }
       if (next.status === 'approved' && old.status !== 'approved') only(role, ['admin'], 'approve support access (the tenant administrator decides)');

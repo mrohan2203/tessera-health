@@ -64,3 +64,28 @@ resource "aws_sns_sms_preferences" "sms" {
   monthly_spend_limit = 100
   default_sender_id   = ""
 }
+
+# Replies to texts (Phase 7). Register the origination number's two-way channel to this topic (DEPLOY.md
+# step 9). SNS posts each reply to the API, which checks SNS's signature before acting. Encrypted with
+# the data key; only AWS End User Messaging may publish.
+resource "aws_sns_topic" "sms_inbound" {
+  count             = var.messaging ? 1 : 0
+  name              = "${local.name}-sms-inbound"
+  kms_master_key_id = aws_kms_key.data.id
+}
+resource "aws_sns_topic_policy" "sms_inbound" {
+  count = var.messaging ? 1 : 0
+  arn   = aws_sns_topic.sms_inbound[0].arn
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{
+    Sid       = "EndUserMessagingPublishes", Effect = "Allow", Principal = { Service = "sms-voice.amazonaws.com" }, Action = "sns:Publish", Resource = aws_sns_topic.sms_inbound[0].arn,
+    Condition = { StringEquals = { "aws:SourceAccount" = local.account } }
+  }] })
+}
+resource "aws_sns_topic_subscription" "sms_inbound" {
+  count                  = var.messaging ? 1 : 0
+  topic_arn              = aws_sns_topic.sms_inbound[0].arn
+  protocol               = "https"
+  endpoint               = "https://${local.api_host}/api/sms/inbound"
+  endpoint_auto_confirms = true # the API confirms the subscription itself, after checking the signature
+  raw_message_delivery   = false
+}

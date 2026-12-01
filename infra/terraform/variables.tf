@@ -3,8 +3,13 @@ variable "region" {
   default = "us-west-2"
 }
 variable "env" {
-  type    = string
-  default = "prod"
+  description = "prod, or staging: a separate stack whose database may hold synthetic patients only (DEPLOY.md, staging)."
+  type        = string
+  default     = "prod"
+  validation {
+    condition     = contains(["prod", "staging"], var.env)
+    error_message = "env must be prod or staging."
+  }
 }
 variable "domain" {
   description = "Registrable domain you control in Route 53, e.g. bayview-health.org. App and API must share it (the session cookie is SameSite=Strict)."

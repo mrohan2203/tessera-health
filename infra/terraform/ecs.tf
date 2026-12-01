@@ -73,9 +73,10 @@ locals {
     APP_ORIGIN            = "https://${local.app_host}", PUBLIC_API = "https://${local.api_host}",
     OIDC_ISSUER           = var.oidc_issuer, OIDC_CLIENT_ID = var.oidc_client_id, OIDC_REDIRECT = "https://${local.api_host}/api/auth/oidc/callback",
     WORM_BUCKET           = aws_s3_bucket.worm.id, WORM_RETENTION_DAYS = tostring(var.worm_retention_days), AWS_REGION = var.region,
-    AUDIT_SIGNING_KMS_KEY = aws_kms_alias.audit.arn,
+    AUDIT_SIGNING_KMS_KEY = aws_kms_alias.audit.arn, DEPLOYMENT = var.env == "staging" ? "staging" : "production",
     OUTBOX_TRANSPORT      = var.messaging ? "aws" : "off", OUTBOX_EMAIL_FROM = var.messaging ? "Tessera <tessera@${local.notify_domain}>" : "",
     OUTBOX_SES_CONFIG_SET = var.messaging ? aws_sesv2_configuration_set.notify[0].configuration_set_name : "",
+    SMS_INBOUND_TOPIC_ARN = var.messaging ? aws_sns_topic.sms_inbound[0].arn : "",
   }
   container = {
     image                  = "${aws_ecr_repository.api.repository_url}:${var.image_tag}"

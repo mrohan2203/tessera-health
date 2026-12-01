@@ -18,7 +18,7 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
 COPY migrations ./migrations
-COPY seed/initial-state.json ./seed/initial-state.json
+COPY seed/initial-state.json seed/synthetic.json ./seed/
 ENV NODE_ENV=production LISTEN_HOST=0.0.0.0 API_PORT=8787 PGSSL=1 PGSSL_CA=/etc/ssl/rds/global-bundle.pem \
     NODE_OPTIONS="--experimental-strip-types --no-warnings" TZ=UTC
 USER tessera

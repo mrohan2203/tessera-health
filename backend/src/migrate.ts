@@ -36,4 +36,10 @@ for (const f of readdirSync(dir).filter((x) => x.endsWith('.sql')).sort()) {
   try { await own.query(readFileSync(new URL(f, dir), 'utf8')); await own.query('insert into public.schema_migrations (name) values ($1)', [f]); await own.query('commit'); console.log('applied', f); }
   catch (e) { await own.query('rollback'); console.error('failed', f, (e as Error).message); process.exitCode = 1; break; }
 }
+// Mark the database once with its kind of deployment (migration 020); refuse a mismatch
+if (!process.exitCode) {
+  await own.query('insert into public.deployment (kind) values ($1) on conflict do nothing', [env.DEPLOYMENT]);
+  const kind = (await own.query('select kind from public.deployment')).rows[0].kind;
+  if (kind !== env.DEPLOYMENT) { console.error(`This database is marked ${kind}; these settings say ${env.DEPLOYMENT}. Nothing else was changed.`); process.exitCode = 1; }
+}
 await own.end();

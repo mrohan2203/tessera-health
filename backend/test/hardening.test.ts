@@ -35,7 +35,7 @@ after(async () => { env.OIDC_ISSUER = ''; await app.close(); await appPool.end()
 
 /* ---------------- authenticator codes work once ---------------- */
 test('an authenticator code cannot be used twice', async () => {
-  resetLimits();
+  await resetLimits();
   const code = totp(creds['elena.cardio'].totpSecret);
   const a = await pw('elena.cardio');
   assert.equal((await app.inject({ method: 'POST', url: '/api/auth/mfa', headers: { ...H, cookie: ck(a) }, payload: { code } })).statusCode, 200);
@@ -50,7 +50,7 @@ test('an authenticator code cannot be used twice', async () => {
 
 /* ---------------- rate limits ---------------- */
 test('sign-in is rate limited per address, audited once, and other addresses are unaffected', async () => {
-  resetLimits();
+  await resetLimits();
   const before = await audits('rate-limited', 'denied');
   const codes: number[] = [];
   for (let i = 0; i < 14; i++) codes.push((await app.inject({ method: 'POST', url: '/api/auth/password', headers: H, payload: { username: 'nobody', password: 'x' }, remoteAddress: '10.9.9.9' })).statusCode);
@@ -59,7 +59,7 @@ test('sign-in is rate limited per address, audited once, and other addresses are
   assert.ok(Number(r.headers['retry-after']) > 0);
   assert.equal(await audits('rate-limited', 'denied'), before + 1, 'flood should be audited once a minute, not per request');
   assert.equal((await pw('grace.rn', '10.1.1.1')).statusCode, 200, 'another address was blocked');
-  resetLimits();
+  await resetLimits();
 });
 
 /* ---------------- identity provider ---------------- */
@@ -94,7 +94,7 @@ await new Promise<void>((r) => idp.listen(0, '127.0.0.1', () => r()));
 issuer = `http://127.0.0.1:${(idp.address() as any).port}`;
 
 async function oidcSignIn(user: string) {
-  resetLimits(); // this test makes more sign-in requests from one address than the limit allows
+  await resetLimits(); // this test makes more sign-in requests from one address than the limit allows
   const start = await app.inject({ method: 'GET', url: '/api/auth/oidc/start' });
   assert.equal(start.statusCode, 302, start.body);
   const loc = new URL(String(start.headers.location)); loc.searchParams.set('login_hint', user);
@@ -104,7 +104,7 @@ async function oidcSignIn(user: string) {
   return { r, cb };
 }
 test('sign-in through the identity provider: PKCE, state, nonce, signature, MFA and the account all checked', async () => {
-  resetLimits(); clearOidcCache();
+  await resetLimits(); clearOidcCache();
   Object.assign(env, { OIDC_ISSUER: issuer, OIDC_CLIENT_ID: 'tessera-app', OIDC_CLIENT_SECRET: 's3cret', OIDC_REDIRECT: 'http://localhost:8787/api/auth/oidc/callback' });
   assert.deepEqual(JSON.parse((await app.inject({ method: 'GET', url: '/api/auth/config' })).body).oidc, true);
   assert.equal((await pw('elena.cardio')).statusCode, 403, 'password sign-in still open with an identity provider');
@@ -181,7 +181,7 @@ test('master key rotation re-wraps every key without touching health data', asyn
 
 /* ---------------- readiness, metrics, logs ---------------- */
 test('readiness checks the database, keys and audit; metrics and logs carry no health data', async () => {
-  resetLimits();
+  await resetLimits();
   const r = JSON.parse((await app.inject({ method: 'GET', url: '/api/ready' })).body);
   assert.deepEqual(r, { ok: true, checks: { database: true, keys: true, audit: true } });
   env.ALLOW_TOTP_REUSE = true;

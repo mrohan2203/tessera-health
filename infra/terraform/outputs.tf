@@ -19,3 +19,7 @@ output "audit_signing_key" {
 output "notify_domain" {
   value = var.messaging ? local.notify_domain : "(messaging off)"
 }
+output "sms_inbound_topic" {
+  description = "Set the origination number's two-way SMS channel to this topic (DEPLOY.md step 9)."
+  value       = var.messaging ? aws_sns_topic.sms_inbound[0].arn : "(messaging off)"
+}

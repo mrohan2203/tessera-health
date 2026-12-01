@@ -4,24 +4,26 @@
    - Care relationships: built with the same rules the app uses (department, consults, unit and unit
      groups, emergency board, operating theatre cases).
    - Users: a random development password and an authenticator (TOTP) secret each, written only to
-     backend/.dev-credentials.json (git-ignored). Production accounts come from the identity provider. */
-import vm from 'node:vm';
+     backend/.dev-credentials.json (git-ignored). Production accounts come from the identity provider.
+   - Staging (Phase 7): allowed when DEPLOYMENT=staging and the database itself is marked staging.
+     Staff then sign in through the identity provider with the seeded usernames; no credentials file
+     is written. Production refuses. */
 import { env } from './env.ts';
-if (env.PRODUCTION) { console.error('Refusing to seed synthetic patients into a production database. Use npm run create-admin.'); process.exit(1); }
+if (env.PRODUCTION && env.DEPLOYMENT !== 'staging') { console.error('Refusing to seed synthetic patients into a production database. Use npm run create-user.'); process.exit(1); }
 import { readFileSync, writeFileSync } from 'node:fs';
+import { loadSynthetic } from './synthetic.ts';
 import { randomBytes } from 'node:crypto';
 import { ownerPool } from './db.ts';
 import { kms, newDek, encField, blindIndex, hashPassword, newTotpSecret, sealWithKek, patientToken } from './crypto.ts';
 import { POLICY } from './policy.ts';
 import { relationsFor } from './care.ts';
 
-const root = new URL('../../tessera/', import.meta.url);
-const ctx: any = { window: {}, console };
-vm.createContext(ctx);
-for (const f of ['data.js', 'data2.js', 'data3.js', 'data4.js']) vm.runInContext(readFileSync(new URL(f, root), 'utf8'), ctx, { filename: f });
-const SEED = ctx.window.TESSERA_SEED;
+const SEED = loadSynthetic();
 
 const db = ownerPool(); const c = await db.connect();
+// The database says what it is (migration 020); seeding needs it to agree
+const marked = (await c.query('select kind from public.deployment')).rows[0]?.kind;
+if (marked === 'production' || (env.PRODUCTION && marked !== 'staging')) { console.error(`Refusing to seed: this database is marked ${marked || 'unmarked'}.`); process.exit(1); }
 await c.query('begin');
 await c.query('truncate app.ops_versions, app.ops, app.keys, app.record_versions, app.records, app.sessions, app.btg_grants, app.care_relationships, app.patients, app.users cascade');
 
@@ -90,5 +92,8 @@ for (const [coll, pol] of Object.entries(POLICY)) {
 await op('privacyConfig', 'vip', SEED.vip || []);
 await op('privacyConfig', 'staffRelations', SEED.staffRelations || {});
 await c.query('commit'); c.release(); await db.end();
-writeFileSync(new URL('../.dev-credentials.json', import.meta.url), JSON.stringify(creds, null, 1), { mode: 0o600 });
-console.log(`seeded ${SEED.users.length} users, ${SEED.patients.length} patients, ${n} care relationships, ${nrec} patient records, ${nops} operational records; development credentials in backend/.dev-credentials.json (git-ignored)`);
+if (env.PRODUCTION) console.log(`seeded ${SEED.users.length} users, ${SEED.patients.length} patients, ${n} care relationships, ${nrec} patient records, ${nops} operational records (staging: synthetic). Staff sign in through the identity provider with the seeded usernames; no passwords were kept.`);
+else {
+  writeFileSync(new URL('../.dev-credentials.json', import.meta.url), JSON.stringify(creds, null, 1), { mode: 0o600 });
+  console.log(`seeded ${SEED.users.length} users, ${SEED.patients.length} patients, ${n} care relationships, ${nrec} patient records, ${nops} operational records; development credentials in backend/.dev-credentials.json (git-ignored)`);
+}
