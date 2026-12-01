@@ -148,7 +148,7 @@ test('bulk export with _since returns only patients whose record changed after t
   assert.equal((await kick(`/fhir/r4/Patient/$export?_since=${encodeURIComponent(new Date(Date.now() + 864e5).toISOString())}`)).statusCode, 400, 'a future _since');
   await new Promise((r) => setTimeout(r, 20));
   const since = (await owner.query('select now() as n')).rows[0].n.toISOString();
-  await owner.query("update app.patients set bed = bed where id = 'P01'");
+  await owner.query("update app.patients set bed = 'T7-1' where id = 'P01'");
   const k = await kick(`/fhir/r4/Patient/$export?_type=Patient&_since=${encodeURIComponent(since)}`);
   assert.equal(k.statusCode, 202, k.body);
   let m: any; for (let i = 0; i < 100; i++) { m = await app.inject({ method: 'GET', url: new URL(String(k.headers['content-location'])).pathname, headers: ck }); if (m.statusCode !== 202) break; await new Promise((r) => setTimeout(r, 50)); }
@@ -184,14 +184,14 @@ test('a reply of C to an appointment reminder confirms that appointment; forged 
   assert.equal((await inbound(snsMessage({ originationNumber: from, messageBody: 'C' }, { topic: TOPIC + '-x' }))).statusCode, 403);
   const bad = snsMessage({ originationNumber: from, messageBody: 'C' }); bad.SigningCertURL = 'https://evil.example/sns.pem';
   assert.equal((await inbound(bad)).statusCode, 403);
-  assert.equal((await owner.query("select count(*)::int as n from app.appt_confirmations where appt_key = 'K-T7'")).rows[0].n, 0, 'a forged reply confirmed');
+  assert.equal((await owner.query("select count(*)::int as n from app.appt_replies where appt_key = 'K-T7'")).rows[0].n, 0, 'a forged reply confirmed');
   // something else, then C
   assert.equal((await inbound(snsMessage({ originationNumber: from, messageBody: 'what time?' }))).statusCode, 200);
-  assert.equal((await owner.query("select count(*)::int as n from app.appt_confirmations where appt_key = 'K-T7'")).rows[0].n, 0);
+  assert.equal((await owner.query("select count(*)::int as n from app.appt_replies where appt_key = 'K-T7'")).rows[0].n, 0);
   const ok = snsMessage({ originationNumber: from, messageBody: ' c ' });
   assert.equal((await inbound(ok)).statusCode, 200);
   assert.equal((await inbound(ok)).statusCode, 200, 'a retried delivery');
-  assert.equal((await owner.query("select count(*)::int as n from app.appt_confirmations where appt_key = 'K-T7' and patient_id = 'P03'")).rows[0].n, 1);
+  assert.equal((await owner.query("select count(*)::int as n from app.appt_replies where appt_key = 'K-T7' and patient_id = 'P03'")).rows[0].n, 1);
   const appt = (await boot('sofia.frontdesk')).records.appts.find((a: any) => a._k === 'K-T7'); assert.ok(appt.smsConfirmedAt, 'the front desk does not see the confirmation');
   assert.equal(await confirmations() - before, 1);
   // a number Tessera never texted

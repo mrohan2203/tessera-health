@@ -278,7 +278,7 @@
     { unit: 'PERIOP', shift: 'Day 06:30–17:00', staff: ['Jamal Rivers, RN', 'Dr. Marcus Yee (Anesthesia)', 'Dr. Caroline Weiss'], ratio: null }
   ];
   SEED.reminders = [
-    { patient: 'P11', kind: 'Appointment', channel: 'SMS', when: 'Tomorrow 09:00', status: 'Scheduled', msg: 'You have an upcoming visit at Bayview. Reply C to confirm or call (415) 555-0100.' },
+    { patient: 'P11', kind: 'Appointment', channel: 'SMS', when: 'Tomorrow 09:00', status: 'Scheduled', msg: 'You have an upcoming visit at Bayview. Reply C to confirm, R to reschedule or X to cancel.' },
     { patient: 'P09', kind: 'Lab due', channel: 'App', when: 'Today 11:00', status: 'Delivered', msg: 'A lab test is due. Open the Tessera app for details.' },
     { patient: 'P06', kind: 'Medication', channel: 'App push', when: 'Daily 20:00', status: 'Delivered', msg: 'Reminder: it is time for your scheduled medication.' },
     { patient: 'P05', kind: 'Telehealth', channel: 'Email', when: 'Today 09:45', status: 'Opened', msg: 'Your video visit starts soon. Sign in to the Tessera app to join.' }

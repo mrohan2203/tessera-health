@@ -20,7 +20,44 @@ The prototype enforces its security rules in the browser. This folder holds the 
 | 5b · Deployment | AWS us-west-2: ECS Fargate, RDS, KMS, S3 Object Lock, WAF, CloudFront, CloudWatch, CloudTrail, AWS Backup | **Ready to deploy** (written and validated; not applied) |
 | 6 · Remaining code gaps | KMS-signed audit checkpoints, outbox delivery (SES/SNS), SMART consent screen, FHIR bulk export, live iPhone build | **Done** (local; messaging off until BAAs) |
 | 7 · Before staging | Staging mode, SMART app registration, shared rate limits, refresh tokens, `_since` exports, SMS replies, live-mode wording | **Done** (local) |
-| After 7 | Staging deployment, then production: BAAs, independent penetration test, formal HIPAA risk analysis, App Store distribution | Open (needs you) |
+| 8 · Finishing touches | SMS replies R and X, `_since` exports by resource, audit signing key in a separate security account (optional) | **Done** (local) |
+| After 8 | Staging deployment, then production: BAAs, independent penetration test, formal HIPAA risk analysis, App Store distribution | Open (needs you) |
+
+## Phase 8: finishing touches
+
+### SMS replies R and X (migration 024)
+
+- **The reminder** now says: Reply C to confirm, R to reschedule or X to cancel.
+- **R and X are requests, not changes:**
+  - A text never moves or cancels a visit.
+  - The front desk queue shows "Asked by text to reschedule" or "Asked by text to cancel", and the front desk is paged to call the patient.
+  - The patient gets an acknowledgement on the same thread, so a later C still reaches the same visit.
+- **The latest reply wins:** one row per appointment in `app.appt_replies` (renamed from `appt_confirmations`), written only by `app.reply_appointment`, which answers only the delivery worker.
+- **Unchanged:** anything else is recorded as not understood and changes nothing; no phone number is stored or audited.
+
+### `_since` exports by resource
+
+- **Chart resources** (Patient, problems, allergies, chart medicines and labs, current vitals) are included when the patient row or its chart update changed. Their ids follow list position, so they go out together.
+- **Separate records** (vitals log, lab orders, medication orders, signed notes) are included only if that record changed.
+- **Not reported:** deletions and withdrawn items, as Bulk Data allows.
+- **Audit:** a patient with nothing of the requested types changed is not exported and gets no disclosure row.
+- **Key rotation is not a change:** re-wrapping a patient's data key no longer moves `updated_at`. Change times are compared in SQL, because JavaScript dates drop the microseconds.
+
+### Audit signing key in a separate account ([`infra/security-account`](../infra/security-account/main.tf))
+
+- **Optional Terraform** for a security account the application's administrators do not control. It creates the ECC P-256 key there.
+- **Only the API's task role signs:** its ARN is matched by principal, so the key can exist before the role.
+- **Anyone in the workload account can read the public key** and verify.
+- **Switching on:** set `audit_signing_key_arn` in the main stack. The main stack's own key stays but loses `kms:Sign`, and the API gets it as `AUDIT_VERIFY_KMS_KEYS`.
+- **What the verifier trusts:**
+  - Each checkpoint names the key that signed it.
+  - Only the current key and the listed retired keys are trusted.
+  - A retired key counts only for checkpoints written before the current key's first.
+  - So re-enabling the old key, or signing with a key of one's own, shows up as a problem.
+
+### Also fixed
+
+- **Demo data:** before 08:00 local time, the demo dated today's results in the future, which closed a care-plan task by itself. Results are now never later than now.
 
 ## Phase 7: ready for staging
 
@@ -52,7 +89,7 @@ The prototype enforces its security rules in the browser. This folder holds the 
 
 - **Who gets refresh tokens:** apps the hospital allowed to stay connected, and only when the user keeps "Stay connected for up to 30 days" ticked on the consent screen.
 - **How they work:** each use swaps the token for a new one, and no refresh can widen the scopes. Presenting a spent token again revokes the whole connection, and Disconnect ends refresh tokens too.
-- **`_since` exports:** they include patients whose record or directory row changed after that moment, with all of each patient's resources. A patient's `updated_at` is kept by a trigger.
+- **`_since` exports:** they include patients whose record or directory row changed after that moment. A patient's `updated_at` is kept by a trigger. (Phase 8 narrows this to the resources that changed.)
 
 ### Replies to texts (migration 023, [`src/sns.ts`](src/sns.ts))
 

@@ -226,14 +226,15 @@ export function build() {
       const { rows } = await c.query('select r.coll, r.key, r.patient_id, r.version, r.body_enc, p.dek_wrapped from app.records r join app.patients p on p.id = r.patient_id where r.patient_id = any($1) and ($2::timestamptz is null or r.updated_at > $2) order by r.ord', [pids, since]);
       const deks = new Map<string, Buffer>();
       // appointment confirmations by text (Phase 7), visible under the same row-level security
-      const conf = new Map<string, string>((await c.query('select patient_id, appt_key, confirmed_at from app.appt_confirmations where patient_id = any($1)', [pids])).rows.map((x: any) => [`${x.patient_id}|${x.appt_key}`, x.confirmed_at.toISOString()]));
+      const conf = new Map<string, any>((await c.query('select patient_id, appt_key, kind, replied_at from app.appt_replies where patient_id = any($1)', [pids])).rows.map((x: any) => [`${x.patient_id}|${x.appt_key}`, x]));
       for (const r of rows) {
         if (!POLICY[r.coll]) continue;
         if (!deks.has(r.patient_id)) deks.set(r.patient_id, kms.unwrap(r.dek_wrapped));
         const raw = decJson(deks.get(r.patient_id)!, r.body_enc);
         if (!readable(role, r.coll, raw)) continue;
         let body = projectItem(role, r.coll, raw); if (body == null) continue;
-        if (r.coll === 'appts' && conf.has(`${r.patient_id}|${r.key}`)) body = { ...body, smsConfirmedAt: conf.get(`${r.patient_id}|${r.key}`) };
+        const rep = r.coll === 'appts' ? conf.get(`${r.patient_id}|${r.key}`) : null;
+        if (rep) body = rep.kind === 'confirm' ? { ...body, smsConfirmedAt: rep.replied_at.toISOString() } : { ...body, smsRequest: { kind: rep.kind, at: rep.replied_at.toISOString() } };
         if (ARRAY_COLLS.has(r.coll)) out.records[r.coll].push(body); else out.records[r.coll][r.key] = body;
         out.versions[`${r.coll}|${r.key}`] = r.version;
       }
@@ -598,6 +599,7 @@ export function build() {
   /* ---------- outbound messages (Phase 4b) ----------
      Pager, email and SMS leave the hospital, so they are built only from tokens and fixed text: never
      a name, MRN or clinical value. A test scans every message. Delivery is a separate worker. */
+  const REMINDER = 'You have an upcoming visit at Bayview. Reply C to confirm, R to reschedule or X to cancel.';
   async function outbox(c: any, channel: string, toUser: string | null, toRole: string | null, subject: string, body: string, ref: string | null = null) {
     await c.query('insert into app.outbox (channel, to_user, to_role, subject, body, ref) values ($1,$2,$3,$4,$5,$6)', [channel, toUser, toRole, subject, body, ref]);
   }
@@ -608,13 +610,19 @@ export function build() {
     if (coll === 'bedRequests' && !old) await outbox(c, 'pager', null, 'receptionist', 'Bed request', `An admission is waiting for a bed in ${String(next.unit || '').slice(0, 12)}. Open Tessera, Bed board.`);
     if (coll === 'roleRequests' && !old) await outbox(c, 'email', null, 'admin', 'Role change to approve', 'A role change is waiting for a second administrator. Open Tessera, Users and roles.');
     if (coll === 'supportReq' && !old) await outbox(c, 'email', null, 'admin', 'Support access request', 'The platform team asked for temporary support access. Open Tessera to approve or decline.');
-    if (coll === 'appts' && !old) await outbox(c, 'sms', null, `patient:${token}`, 'Appointment reminder', 'You have an upcoming visit at Bayview. Reply C to confirm or call (415) 555-0100.', `appts|${key}`);
+    if (coll === 'appts' && !old) await outbox(c, 'sms', null, `patient:${token}`, 'Appointment reminder', REMINDER, `appts|${key}`);
   }
   /* ---------- SMS replies (Phase 7) ----------
      AWS End User Messaging publishes each inbound text to an SNS topic, which posts it here. The
-     signature is checked against SNS's certificate (src/sns.ts) and the topic must be ours. A reply of
-     C, CONFIRM, YES or Y confirms the appointment that the latest reminder to that number was about.
-     Replies to anything else are recorded as unknown; STOP and HELP are handled by AWS itself. */
+     signature is checked against SNS's certificate (src/sns.ts) and the topic must be ours. A reply is
+     matched to the latest reminder sent to that number in the last 14 days:
+       C, CONFIRM, YES, Y   confirms the appointment
+       R, RESCHEDULE        asks the front desk to move it (they call the patient)
+       X, CANCEL            asks the front desk to cancel it (a text never cancels a visit by itself)
+     Reschedule and cancel page the front desk and text the patient an acknowledgement. Anything else is
+     recorded as unknown and changes nothing; STOP and HELP are handled by AWS itself. */
+  const REPLIES: Record<string, string> = { C: 'confirm', CONFIRM: 'confirm', YES: 'confirm', Y: 'confirm', R: 'reschedule', RESCHEDULE: 'reschedule', X: 'cancel', CANCEL: 'cancel' };
+  const REPLY_TEXT: Record<string, string> = { confirm: 'appointment confirmed by text', reschedule: 'patient asked by text to reschedule', cancel: 'patient asked by text to cancel' };
   app.post('/api/sms/inbound', async (req: any, reply) => {
     let m: any; try { m = typeof req.body === 'string' ? JSON.parse(req.body) : req.body; } catch { return reply.code(400).send({ error: 'bad message' }); }
     try { await verifySns(m, env.SMS_INBOUND_TOPIC_ARN); }
@@ -636,11 +644,16 @@ export function build() {
       if (d) {
         understood = 'unknown';
         const token = String(d.recipient).startsWith('patient:') ? String(d.recipient).slice(8) : '';
-        if (['C', 'CONFIRM', 'YES', 'Y'].includes(text) && token && String(d.ref || '').startsWith('appts|')) {
-          const ok = (await c.query('select app.confirm_appointment($1, $2) as ok', [token, String(d.ref).slice(6)])).rows[0].ok;
-          understood = ok ? 'confirm' : 'no-match';
+        const kind = REPLIES[text];
+        if (kind && token && String(d.ref || '').startsWith('appts|')) {
+          const ok = (await c.query('select app.reply_appointment($1, $2, $3) as ok', [token, String(d.ref).slice(6), kind])).rows[0].ok;
+          understood = ok ? kind : 'no-match';
+          if (ok && kind !== 'confirm') {
+            await outbox(c, 'pager', null, 'receptionist', kind === 'cancel' ? 'Cancellation request' : 'Reschedule request', `${token} replied by text asking to ${kind} a visit. Open Tessera, OPD queue, and call the patient.`);
+            await outbox(c, 'sms', null, `patient:${token}`, 'Bayview', `We got your request to ${kind} your visit. The front desk will call you. Reply C to keep the visit instead.`, d.ref);
+          }
         }
-        audit({ action: 'sms-reply', resource: `outbox-delivery:${d.id}`, patient_token: token, purpose: 'Treatment', detail: understood === 'confirm' ? 'appointment confirmed by text' : 'reply not understood; no change' });
+        audit({ action: 'sms-reply', resource: `outbox-delivery:${d.id}`, patient_token: token, purpose: 'Treatment', detail: REPLY_TEXT[understood] || 'reply not understood; no change' });
       } else audit({ action: 'sms-reply', outcome: 'no-match', detail: 'no recent reminder to that number' });
       await c.query('update app.inbound_sms set understood = $2, matched_delivery = $3 where message_id = $1', [String(m.MessageId), understood, d ? d.id : null]);
     });
@@ -885,8 +898,7 @@ export function build() {
   async function exportKickoff(req: any, reply: any) {
     const k = await fhirCaller(req, reply); if (!k) return;
     if (!/respond-async/.test(String(req.headers.prefer || ''))) return fhirSend(reply, outcome('invalid', 'Bulk export needs the header Prefer: respond-async.'), 400);
-    // _since (Phase 7): patients whose record changed after that moment; for each, all their resources
-    // (Tessera tracks changes per patient record, not per derived resource)
+    // _since: only resources that changed after that moment (Phase 8; see runExport)
     let since: Date | null = null;
     if (req.query._since) { since = new Date(String(req.query._since)); if (isNaN(+since) || +since > Date.now()) return fhirSend(reply, outcome('invalid', '_since must be a past instant, e.g. 2026-11-01T00:00:00Z.'), 400); }
     if (req.query._outputFormat && !/^(application\/fhir\+ndjson|application\/ndjson|ndjson)$/.test(String(req.query._outputFormat))) return fhirSend(reply, outcome('not-supported', 'Only NDJSON output is supported.'), 400);
@@ -913,14 +925,24 @@ export function build() {
     try {
       await withAudit(actor(k.s), 'bulk-export', async (c, audit) => {
         const tx = (await c.query('select now() as n')).rows[0].n;
-        let pids: string[] = (await c.query(`select p.id from app.patients p where $1::timestamptz is null or p.updated_at > $1
-          or exists (select 1 from app.records r where r.patient_id = p.id and r.updated_at > $1) order by p.id`, [since])).rows.map((r: any) => r.id); // row-level security decides
+        const found = (await c.query(`select p.id, $1::timestamptz is not null and p.updated_at > $1 as row_changed from app.patients p where $1::timestamptz is null or p.updated_at > $1
+          or exists (select 1 from app.records r where r.patient_id = p.id and r.updated_at > $1) order by p.id`, [since])).rows; // row-level security decides
+        const rowChanged = new Set(found.filter((r: any) => r.row_changed).map((r: any) => r.id)); // compared in SQL: microseconds matter
+        let pids: string[] = found.map((r: any) => r.id);
         if (k.s.role === 'patient') pids = pids.filter((p) => p === k.s.patient_id);
-        const recs = (await loadRecords(c, k.s, pids, false)).records;
+        // With _since, resources come from two places and each is included only if it changed:
+        //   the chart (Patient, problems, allergies, chart medicines and labs, current vitals): when the
+        //     patient row or its chart update changed, all of them (their ids follow list position)
+        //   separate records (vitals log, lab orders, medication orders, signed notes): only those changed
+        // Deleted or withdrawn items are not reported, as Bulk Data allows.
+        const recs = (await loadRecords(c, k.s, pids, false, since)).records;
         const by = new Map<string, any[]>(types.map((t) => [t, []]));
         for (const pid of pids) {
           const r = await fhirPatient(c, k, pid); if (!r) continue;
-          const list = [...(types.includes('Patient') ? [patient(r.p)] : []), ...resourcesFor(r.p, recs, new Set(types))];
+          const chart = !since || rowChanged.has(pid) || !!recs.patientPatches[pid];
+          const list = !since ? [...(types.includes('Patient') ? [patient(r.p)] : []), ...resourcesFor(r.p, recs, new Set(types))]
+            : [...(chart && types.includes('Patient') ? [patient(r.p)] : []), ...(chart ? resourcesFor(r.p, emptyRecords(), new Set(types)) : []), ...resourcesFor({ id: r.p.id }, recs, new Set(types))];
+          if (!list.length) continue; // nothing of the requested types changed: not disclosed, not audited
           for (const x of list) by.get(x.resourceType)?.push(x);
           audit({ action: 'fhir-export', resource: types.join(','), patient_token: r.row.token, purpose: PURPOSE[k.s.role], detail: `${k.app}: ${list.length} resource(s)` });
         }

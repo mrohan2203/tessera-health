@@ -69,3 +69,13 @@ variable "notify_subdomain" {
   type        = string
   default     = "notify"
 }
+
+variable "audit_signing_key_arn" {
+  description = "Optional: ARN of an ECC P-256 signing key in a separate security account (created with ../security-account). Empty signs with the key in this account."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.audit_signing_key_arn == "" || can(regex("^arn:aws:kms:us-west-2:[0-9]{12}:key/[0-9a-f-]{36}$", var.audit_signing_key_arn))
+    error_message = "audit_signing_key_arn must be a KMS key ARN (not an alias) in us-west-2."
+  }
+}

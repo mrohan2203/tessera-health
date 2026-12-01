@@ -65,9 +65,9 @@ This is a working threat model for the Tessera API and the app's live mode. It i
 - **Rate limits fall back to per-instance** for 30 seconds if the database cannot answer; the AWS WAF rate rule still applies at the edge.
 - **Development keys are files.** Production uses AWS KMS for the master key and checkpoint signing, and S3 Object Lock for checkpoints (Terraform in `infra/`); nothing is applied yet.
 - **Message delivery is off in production until the BAA covers it** (`messaging = false`). SMS in the US also needs a registered origination number (toll-free or 10DLC) before SNS will deliver.
-- **SMS replies are trusted to come from the number they show.** Caller ID can be spoofed, so a reply only confirms an appointment, never reveals or changes anything else. STOP is honoured by AWS.
+- **SMS replies are trusted to come from the number they show.** Caller ID can be spoofed, so a reply only confirms an appointment or asks the front desk to call about moving or cancelling it; it never reveals or changes anything else. STOP is honoured by AWS.
 - **Staging holds synthetic data only.** The database marker and the seed refuse production; staff must not load real data into staging.
 - **No independent penetration test yet.** `probe.test.ts` is an automated check, not a substitute.
-- **Insider with database superuser and the API's task role** could have KMS sign a forged checkpoint while the role is held. Every `Sign` is in CloudTrail; for stronger separation move the signing key to a separate security account.
+- **Insider with database superuser and the API's task role** could have KMS sign a forged checkpoint while the role is held. Every `Sign` is in CloudTrail; for stronger separation, put the signing key in a separate security account (`infra/security-account`, `audit_signing_key_arn`).
 - **Business associate agreements** are needed with AWS, the identity provider and the messaging provider before live data.
 - **Workforce, physical and administrative safeguards** (training, sanctions, contingency plan, device controls) are the covered entity's programme, not code.

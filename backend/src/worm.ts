@@ -50,16 +50,17 @@ export class S3Worm implements WormStore {
    asymmetric AWS KMS key (production, Phase 6): the API can ask KMS to sign but never sees the private
    key, and verification needs only the public key, so an auditor can check checkpoints with no secret
    and without the power to forge one. */
-export interface Signer { alg: string; kid?: string; sign(m: Buffer): Promise<string>; verify(m: Buffer, sig: string): Promise<boolean>; }
+export interface Signer { alg: string; kid?: string; retired?: boolean; arn?: () => Promise<string>; sign(m: Buffer): Promise<string>; verify(m: Buffer, sig: string): Promise<boolean>; }
 export function hmacSigner(key: Buffer): Signer {
   const mac = (m: Buffer) => createHmac('sha256', key).update(m).digest('hex');
   return { alg: 'HS256', sign: async (m) => mac(m), verify: async (m, sig) => { const a = Buffer.from(mac(m)), b = Buffer.from(String(sig)); return a.length === b.length && timingSafeEqual(a, b); } };
 }
-export function kmsSigner(keyId: string): Signer {
+export function kmsSigner(keyId: string, retired = false): Signer {
   let pub: Promise<{ der: Buffer; keyId: string }> | null = null;
   const key = () => (pub ??= kmsPublicKey(keyId).catch((e) => { pub = null; throw e; }));
   const s: Signer = {
-    alg: 'ES256-KMS', kid: keyId,
+    alg: 'ES256-KMS', kid: keyId, retired,
+    arn: async () => (await key()).keyId,   // the key's full ARN, as KMS records it in each signature
     async sign(m) { const r = await kmsSign(keyId, m); s.kid = r.keyId; return r.signature; },
     async verify(m, sig) { const k = await key(); return ecVerify('sha256', m, createPublicKey({ key: k.der, format: 'der', type: 'spki' }), Buffer.from(String(sig), 'base64')); },
   };
@@ -67,12 +68,15 @@ export function kmsSigner(keyId: string): Signer {
 }
 export interface Signers { write: Signer | null; verify: Signer[]; }
 /* From the settings: KMS signs when configured (production), else the HMAC key. Both verify, so
-   checkpoints written before the switch still check out. Null when neither is set. */
-export function auditSigners(e: { AUDIT_SIGNING_KMS_KEY: string; AUDIT_SIGNING_KEY_HEX: string }): Signers | null {
+   checkpoints written before the switch still check out. Retired KMS keys (Phase 8: after moving the
+   key to another account) only verify, and only checkpoints written before the current key's first.
+   Null when nothing is set. */
+export function auditSigners(e: { AUDIT_SIGNING_KMS_KEY: string; AUDIT_SIGNING_KEY_HEX: string; AUDIT_VERIFY_KMS_KEYS?: string }): Signers | null {
   const kms = e.AUDIT_SIGNING_KMS_KEY ? kmsSigner(e.AUDIT_SIGNING_KMS_KEY) : null;
+  const retired = String(e.AUDIT_VERIFY_KMS_KEYS || '').split(',').map((x) => x.trim()).filter(Boolean).map((k) => kmsSigner(k, true));
   const hmac = e.AUDIT_SIGNING_KEY_HEX ? hmacSigner(Buffer.from(e.AUDIT_SIGNING_KEY_HEX, 'hex')) : null;
-  if (!kms && !hmac) return null;
-  return { write: kms || hmac, verify: [kms, hmac].filter(Boolean) as Signer[] };
+  if (!kms && !hmac && !retired.length) return null;
+  return { write: kms || hmac, verify: [kms, ...retired, hmac].filter(Boolean) as Signer[] };
 }
 const asSigners = (k: Buffer | Signers): Signers => (Buffer.isBuffer(k) ? { write: hmacSigner(k), verify: [hmacSigner(k)] } : k);
 // HS256 keeps the original message so checkpoints written before Phase 6 still verify
@@ -96,7 +100,11 @@ export async function writeCheckpoint(db: any, store: WormStore, keys: Buffer | 
 
 export async function verifyCheckpoints(db: any, store: WormStore, keys: Buffer | Signers) {
   const { verify } = asSigners(keys);
-  const problems: string[] = []; let prev = '', lastAlg = '';
+  const problems: string[] = []; let prev = '', lastAlg = '', currentSeen = false;
+  // A KMS checkpoint names its key; only configured keys are trusted (anyone can make a KMS key and sign)
+  const kmsKeys = verify.filter((x) => x.alg === 'ES256-KMS');
+  const byKid = async (kid?: string) => { if (!kid) return kmsKeys.find((x) => !x.retired) || kmsKeys[0];
+    for (const x of kmsKeys) if (x.kid === kid || (x.arn && (await x.arn().catch(() => '')) === kid)) return x; return undefined; };
   const names = await store.list();
   const chain = (await db.query('select * from audit.verify()')).rows[0];
   if (!chain.ok) problems.push(`hash chain broken at row ${chain.broken_at}`);
@@ -104,11 +112,13 @@ export async function verifyCheckpoints(db: any, store: WormStore, keys: Buffer 
   for (const n of names) {
     const cp = JSON.parse(await store.get(n)) as Checkpoint;
     const { sig, kid, ...rest } = cp; const alg = cp.alg || 'HS256'; lastAlg = alg;
-    const v = verify.find((x) => x.alg === alg);
-    if (!v) problems.push(`${n}: signed with ${alg}, and no ${alg} key is configured to check it`);
+    const v = alg === 'ES256-KMS' ? await byKid(kid) : verify.find((x) => x.alg === alg);
+    if (alg === 'ES256-KMS' && kmsKeys.length && !v) problems.push(`${n}: signed by ${String(kid).slice(0, 120)}, which is not a trusted signing key`);
+    else if (!v) problems.push(`${n}: signed with ${alg}, and no ${alg} key is configured to check it`);
+    else if (v.retired && currentSeen) problems.push(`${n}: signed by a retired key after the current key took over`);
     else if (!(await v.verify(message(rest), sig).catch(() => false))) problems.push(`${n}: signature invalid`);
     if (cp.prev !== prev) problems.push(`${n}: does not follow the previous checkpoint (one is missing or replaced)`);
-    prev = cp.sig;
+    prev = cp.sig; if (v && v.alg === 'ES256-KMS' && !v.retired) currentSeen = true;
     if (cp.seq > max) { problems.push(`${n}: the log ends at row ${max}, before this checkpoint (rows were removed)`); continue; }
     const row = (await db.query('select hash from audit.log where seq = $1', [cp.seq])).rows[0];
     if (!row) problems.push(`${n}: row ${cp.seq} is missing`);

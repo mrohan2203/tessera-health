@@ -14,7 +14,7 @@ output "api_security_group" { value = aws_security_group.api.id }
 output "oidc_redirect_uri" { value = "https://${local.api_host}/api/auth/oidc/callback" }
 output "audit_signing_key" {
   description = "KMS key that signs audit checkpoints. Auditors verify with its public key (aws kms get-public-key)."
-  value       = aws_kms_alias.audit.name
+  value       = local.audit_key_arn
 }
 output "notify_domain" {
   value = var.messaging ? local.notify_domain : "(messaging off)"

@@ -21,7 +21,7 @@
     const rows = list.map((a, i) => { const p = P(a.patient); const idx = S().appts.indexOf(a);
       const wait = a.checkedInAt ? Math.round((Date.now() - new Date(a.checkedInAt)) / 60000) : null;
       const act = a.status === 'Scheduled' ? `<button class="btn small primary" data-act="opd-checkin" data-i="${idx}">Check in</button>` : a.status === 'No-show' ? `<button class="btn small" data-act="opd-resched" data-i="${idx}">Reschedule…</button>` : '';
-      return `<tr><td class="mono">${a.time}</td><td><b>${esc(p.name)}</b><span class="sub">MRN ${p.mrn} · DOB ${p.dob || '—'}</span></td><td>${visitType(a)}<span class="sub">${esc(U(a.provider).name)}</span></td><td>${esc(p.payer)}</td><td>${phoneCell(p)}</td><td>${statePill(a.status)}${a.smsConfirmedAt && a.status === 'Scheduled' ? ` ${pill('ok', 'Confirmed by text')}` : ''}${wait != null ? `<span class="sub">waiting ${wait} min</span>` : ''}</td><td>${act}</td></tr>`; });
+      return `<tr><td class="mono">${a.time}</td><td><b>${esc(p.name)}</b><span class="sub">MRN ${p.mrn} · DOB ${p.dob || '—'}</span></td><td>${visitType(a)}<span class="sub">${esc(U(a.provider).name)}</span></td><td>${esc(p.payer)}</td><td>${phoneCell(p)}</td><td>${statePill(a.status)}${a.status === 'Scheduled' && a.smsRequest ? ` ${pill('warn', a.smsRequest.kind === 'cancel' ? 'Asked by text to cancel' : 'Asked by text to reschedule')}` : a.smsConfirmedAt && a.status === 'Scheduled' ? ` ${pill('ok', 'Confirmed by text')}` : ''}${wait != null ? `<span class="sub">waiting ${wait} min</span>` : ''}</td><td>${act}</td></tr>`; });
     return { title: 'OPD queue', sub: `Outpatient front desk · ${T.dayStr(0)}`, body:
       tiles([[list.length, 'Visits today'], [list.filter((a) => a.status === 'Scheduled').length, 'Not arrived'], [list.filter((a) => ['Arrived', 'Waiting'].includes(a.status)).length, 'Waiting', 'warn'], [list.filter((a) => a.status === 'In room').length, 'In room'], [list.filter((a) => a.status === 'Completed').length, 'Completed', 'ok'], [list.filter((a) => a.status === 'No-show').length, 'No-show', 'crit']]) +
       `<div class="banner info"><p>Front desk sees who is coming, coverage and contact details. Visit reasons and clinical details stay with the care team.</p></div>` +
@@ -98,7 +98,7 @@
     const clash = S().appts.find((a) => a.provider === f.d && !['No-show', 'Rescheduled'].includes(a.status) && Math.abs(T.toMin(a.time) - T.toMin(f.t)) < 30); // visits are 30 minutes
     if (clash) { toast(`${U(f.d).name} already has a visit at ${clash.time}. Pick a slot at least 30 minutes away.`); return; }
     S().appts.push({ patient: f.p, time: f.t, reason: f.k, provider: f.d, status: 'Scheduled' });
-    S().reminders.unshift({ patient: f.p, kind: 'Appointment', channel: 'SMS', when: 'Day before, 09:00', status: 'Scheduled', msg: 'You have an upcoming visit at Bayview. Reply C to confirm or call (415) 555-0100.' });
+    S().reminders.unshift({ patient: f.p, kind: 'Appointment', channel: 'SMS', when: 'Day before, 09:00', status: 'Scheduled', msg: 'You have an upcoming visit at Bayview. Reply C to confirm, R to reschedule or X to cancel.' });
     audit('appointment-book', { patient: P(f.p), detail: `${U(f.d).name} ${f.t}` }); save(); render(); toast('Booked. A reminder is queued.');
   };
 

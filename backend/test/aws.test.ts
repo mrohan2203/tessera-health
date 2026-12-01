@@ -6,7 +6,7 @@ import http from 'node:http';
 import { createHash, randomBytes, generateKeyPairSync, sign as ecSign } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { sign, kmsDecrypt } from '../src/aws.ts';
-import { S3Worm, kmsSigner, hmacSigner, writeCheckpoint, verifyCheckpoints, LocalWorm } from '../src/worm.ts';
+import { S3Worm, kmsSigner, hmacSigner, writeCheckpoint, verifyCheckpoints, LocalWorm, auditSigners } from '../src/worm.ts';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,9 @@ process.env.AWS_ACCESS_KEY_ID = 'AKIDTEST'; process.env.AWS_SECRET_ACCESS_KEY = 
 const seen: any[] = []; const objects = new Map<string, { body: string; headers: any }>();
 const plain = randomBytes(32);
 const ec = generateKeyPairSync('ec', { namedCurve: 'P-256' }); const KEY_ARN = 'arn:aws:kms:us-west-2:111122223333:key/audit';
+// Phase 8: a second key, in a separate security account
+const ec2 = generateKeyPairSync('ec', { namedCurve: 'P-256' }); const SEC_ARN = 'arn:aws:kms:us-west-2:444455556666:key/0d8e7c1a-0000-4000-8000-000000000001';
+const keyFor = (id: string) => (/444455556666/.test(id) ? { arn: SEC_ARN, k: ec2 } : { arn: KEY_ARN, k: ec });
 const mock = http.createServer(async (req, res) => {
   let body = ''; for await (const c of req) body += c;
   seen.push({ method: req.method, url: req.url, headers: req.headers, body });
@@ -26,10 +29,12 @@ const mock = http.createServer(async (req, res) => {
   if (req.headers['x-amz-target'] === 'TrentService.Sign') {
     const j = JSON.parse(body);
     if (j.SigningAlgorithm !== 'ECDSA_SHA_256' || j.MessageType !== 'RAW') { res.writeHead(400); return res.end('{}'); }
-    res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ KeyId: KEY_ARN, Signature: ecSign('sha256', Buffer.from(j.Message, 'base64'), ec.privateKey).toString('base64') }));
+    const kk = keyFor(j.KeyId);
+    res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ KeyId: kk.arn, Signature: ecSign('sha256', Buffer.from(j.Message, 'base64'), kk.k.privateKey).toString('base64') }));
   }
   if (req.headers['x-amz-target'] === 'TrentService.GetPublicKey') {
-    res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ KeyId: KEY_ARN, KeySpec: 'ECC_NIST_P256', PublicKey: ec.publicKey.export({ format: 'der', type: 'spki' }).toString('base64') }));
+    const kk = keyFor(JSON.parse(body).KeyId);
+    res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ KeyId: kk.arn, KeySpec: 'ECC_NIST_P256', PublicKey: kk.k.publicKey.export({ format: 'der', type: 'spki' }).toString('base64') }));
   }
   const u = new URL(req.url!, 'http://x'); const key = decodeURIComponent(u.pathname.replace(/^\/worm\/?/, ''));
   if (req.method === 'PUT') {
@@ -126,4 +131,38 @@ test('KMS-signed audit checkpoints: verify with the public key, old HMAC checkpo
   const s2 = new LocalWorm(mkdtempSync(join(tmpdir(), 'tessera-kms-')));
   await s2.put('checkpoint-000000000020.json', JSON.stringify(forged));
   assert.match((await verifyCheckpoints(db, s2, { write: null, verify: [kms] })).problems.join(';'), /signature invalid/);
+});
+
+test('moving the signing key to another account: old checkpoints verify with the retired key, only until the new key takes over', async () => {
+  const head = { seq: 10 };
+  const db = { query: async (q: string, p?: any[]) => {
+    if (/order by seq desc limit 1/.test(q)) return { rows: [{ seq: head.seq, hash: 'h' + head.seq }] };
+    if (/audit\.verify/.test(q)) return { rows: [{ ok: true }] };
+    if (/max\(seq\)/.test(q)) return { rows: [{ m: head.seq }] };
+    if (/where seq = \$1/.test(q)) return { rows: [{ hash: 'h' + p![0] }] };
+    if (/where seq <= \$1/.test(q)) return { rows: [{ count: p![0] }] };
+    return { rows: [{ count: head.seq }] };
+  } };
+  const store = new LocalWorm(mkdtempSync(join(tmpdir(), 'tessera-move-')));
+  const before = auditSigners({ AUDIT_SIGNING_KMS_KEY: 'alias/tessera-audit', AUDIT_SIGNING_KEY_HEX: '' })!;
+  const after = auditSigners({ AUDIT_SIGNING_KMS_KEY: SEC_ARN, AUDIT_SIGNING_KEY_HEX: '', AUDIT_VERIFY_KMS_KEYS: KEY_ARN })!;
+  await writeCheckpoint(db, store, before);
+  head.seq = 20; const cp = await writeCheckpoint(db, store, after);
+  assert.equal(cp!.kid, SEC_ARN);
+  let v = await verifyCheckpoints(db, store, after);
+  assert.equal(v.ok, true, v.problems.join('; '));
+  // without the retired key configured, the old checkpoint names a key that is not trusted
+  v = await verifyCheckpoints(db, store, auditSigners({ AUDIT_SIGNING_KMS_KEY: SEC_ARN, AUDIT_SIGNING_KEY_HEX: '' })!);
+  assert.match(v.problems.join(';'), /checkpoint-000000000010\.json: signed by .*111122223333.*not a trusted signing key/);
+  // someone in the workload account re-enables the old key and signs a new checkpoint with it
+  head.seq = 30; await writeCheckpoint(db, store, before);
+  v = await verifyCheckpoints(db, store, after);
+  assert.match(v.problems.join(';'), /checkpoint-000000000030\.json: signed by a retired key after the current key took over/);
+  // or signs with a key of their own: the checkpoint says which key, and that key is not trusted
+  const s3 = new LocalWorm(mkdtempSync(join(tmpdir(), 'tessera-move-')));
+  const evil = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const forged = { seq: 30, hash: 'h30', count: 30, at: new Date().toISOString(), prev: '', alg: 'ES256-KMS', kid: 'arn:aws:kms:us-west-2:999999999999:key/evil' } as any;
+  forged.sig = ecSign('sha256', Buffer.from(JSON.stringify(['ES256-KMS', 30, 'h30', 30, forged.at, ''])), evil.privateKey).toString('base64');
+  await s3.put('checkpoint-000000000030.json', JSON.stringify(forged));
+  assert.match((await verifyCheckpoints(db, s3, after)).problems.join(';'), /999999999999.*not a trusted signing key/);
 });

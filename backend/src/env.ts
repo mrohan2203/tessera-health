@@ -60,6 +60,7 @@ export const env = {
   OUTBOX_SES_CONFIG_SET: get('OUTBOX_SES_CONFIG_SET', ''),
   SMS_INBOUND_TOPIC_ARN: get('SMS_INBOUND_TOPIC_ARN', ''),   // SNS topic for replies to texts (Phase 7); empty refuses every inbound post
   AUDIT_SIGNING_KMS_KEY: get('AUDIT_SIGNING_KMS_KEY', ''),     // asymmetric KMS key (ECC P-256) that signs checkpoints in production
+  AUDIT_VERIFY_KMS_KEYS: get('AUDIT_VERIFY_KMS_KEYS', ''),     // Phase 8: earlier signing keys (comma-separated ARNs), verify only
 };
 
 if (!['log', 'aws', 'off'].includes(env.OUTBOX_TRANSPORT)) throw new Error('OUTBOX_TRANSPORT must be log, aws or off');

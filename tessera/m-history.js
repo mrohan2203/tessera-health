@@ -15,7 +15,8 @@
   const decimals = (s) => { const m = String(s).match(/\.(\d+)/); return m ? m[1].length : 0; };
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const rng = (seed) => { let a = (T.fnv ? parseInt(T.fnv(seed), 16) : 7) >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; };
-  const dayAt = (off) => { const d = new Date(); d.setDate(d.getDate() + off); d.setHours(8, 0, 0, 0); return d.getTime(); };
+  // 08:00 on that day, but never in the future (before 08:00, today's results are from half an hour ago)
+  const dayAt = (off) => { const d = new Date(); d.setDate(d.getDate() + off); d.setHours(8, 0, 0, 0); return Math.min(d.getTime(), Date.now() - 30 * 60000); };
   const refRange = (ref) => { const s = String(ref || ''); let m = s.match(/([\d.]+)\s*[–-]\s*([\d.]+)/); if (m) return [+m[1], +m[2]]; m = s.match(/^<\s*([\d.]+)/); if (m) return [null, +m[1]]; m = s.match(/^>\s*([\d.]+)/); if (m) return [+m[1], null]; return [null, null]; };
   const flagFor = (v, ref) => { const [lo, hi] = refRange(ref); if (hi != null && v > hi) return v > hi * 1.15 ? 'HH' : 'H'; if (lo != null && v < lo) return v < lo * 0.85 ? 'LL' : 'L'; return ''; };
 

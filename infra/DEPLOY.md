@@ -190,6 +190,15 @@ Apps find the endpoints at `https://api.<domain>/fhir/r4/.well-known/smart-confi
 
 Patients and clinicians then connect it from the app's own sign-in button, see a consent screen, and can disconnect it under Connected apps. Population exports use `GET /fhir/r4/Patient/$export` with an approved app's token, and `_since` for changes after a moment. They cover only what that user may see, and the files are deleted after 24 hours.
 
+## Optional: the audit signing key in a separate account
+
+By default the key that signs audit checkpoints is in the same account as everything else, so an administrator of that account could rewrite its policy. For stronger separation, put it in a security account (for example one in your AWS Organization that only security staff can reach):
+
+1. With credentials for the security account: `cd infra/security-account && terraform init -backend-config=backend.hcl && terraform apply -var workload_account_id=<this account> -var env=staging`.
+2. In `infra/terraform/terraform.tfvars`, set `audit_signing_key_arn` to the output, and apply the main stack.
+
+After the switch, this account's key stays, without permission to sign, so checkpoints it signed still verify. The verifier trusts it only for checkpoints written before the new key's first, and trusts no key it was not configured with.
+
 ## Day 2
 
 | Task | How |
@@ -204,7 +213,6 @@ Patients and clinicians then connect it from the app's own sign-in button, see a
 ## What this does not do yet
 
 - **App Store distribution of the iPhone app:** the live build is ready (step 10); publishing it needs your Apple developer account.
-- **SMS replies other than C:** they are recorded as not understood; STOP and HELP are handled by AWS.
-- **Signing-key separation:** the audit key is a KMS key in the same account. For stronger separation, create it in a separate security account and grant the task role `kms:Sign` across accounts.
-- **`_since` exports are per patient:** a patient whose record changed is exported in full.
+- **SMS replies beyond C, R and X:** anything else is recorded as not understood; STOP and HELP are handled by AWS.
+- **`_since` exports do not report deletions** (Bulk Data allows this).
 - **Infrastructure cost:** two NAT gateways, a Multi-AZ RDS instance and two Fargate tasks come to roughly **US$300–400 a month** before traffic. Use `nat_gateways = 1` and a smaller database class to cut that for a pilot.

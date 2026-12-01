@@ -53,11 +53,15 @@ with sync_playwright() as pw:
     r = p4.evaluate("""() => fetch('http://localhost:8787/api/records', { method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json', 'x-tessera': '1' },
       body: JSON.stringify({ writes: [{ coll: 'appts', key: 'K-E7', patient: 'P03', version: 0, body: { _k: 'K-E7', patient: 'P03', time: '17:15', reason: 'Follow-up visit', provider: 'U-2002', status: 'Scheduled' } }] }) }).then((r) => r.json())""")
     check(r['results'][0]['ok'], 'a scheduled visit was booked')
-    sql("insert into app.appt_confirmations (patient_id, appt_key) values ('P03', 'K-E7') on conflict do nothing")
+    sql("insert into app.appt_replies (patient_id, appt_key) values ('P03', 'K-E7') on conflict do nothing")
     p4.goto(URL); p4.wait_for_selector('.shell', timeout=8000); p4.wait_for_timeout(800)
     txt = p4.inner_text('.content')
     row = p4.locator('tr', has_text='17:15').inner_text() if p4.locator('tr', has_text='17:15').count() else ''
     check('Confirmed by text' in row, 'the front desk sees "Confirmed by text" on the scheduled visit')
+    sql("update app.appt_replies set kind = 'cancel' where appt_key = 'K-E7'")
+    p4.goto(URL); p4.wait_for_selector('.shell', timeout=8000); p4.wait_for_timeout(800)
+    row = p4.locator('tr', has_text='17:15').inner_text() if p4.locator('tr', has_text='17:15').count() else ''
+    check('Asked by text to cancel' in row and 'Confirmed by text' not in row, 'the front desk sees "Asked by text to cancel" instead')
     check('Connected to the Tessera service' in txt and 'until Phase 4' not in txt, 'the live banner no longer mentions Phase 4')
     check(not errors, 'no page errors: ' + '; '.join(errors[:3]))
     b.close()

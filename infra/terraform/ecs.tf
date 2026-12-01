@@ -52,7 +52,8 @@ resource "aws_iam_role_policy" "task" {
     { Effect = "Allow", Action = ["s3:PutObject", "s3:GetObject"], Resource = "${aws_s3_bucket.worm.arn}/checkpoint-*" },
     { Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.worm.arn },
     { Effect = "Allow", Action = ["kms:GenerateDataKey", "kms:Decrypt"], Resource = aws_kms_key.data.arn, Condition = { StringEquals = { "kms:ViaService" = "s3.${var.region}.amazonaws.com" } } },
-    { Effect = "Allow", Action = ["kms:Sign", "kms:GetPublicKey"], Resource = aws_kms_key.audit.arn },
+    { Effect = "Allow", Action = ["kms:Sign", "kms:GetPublicKey"], Resource = local.audit_key_arn },
+    { Effect = "Allow", Action = ["kms:GetPublicKey"], Resource = aws_kms_key.audit.arn }, # verifies checkpoints signed before a move to another account
     ], [for st in [
       { Effect = "Allow", Action = "ses:SendEmail", Resource = [aws_sesv2_email_identity.notify[0].arn, aws_sesv2_configuration_set.notify[0].arn],
       Condition = { StringLike = { "ses:FromAddress" = "*@${local.notify_domain}" } } },
@@ -73,7 +74,7 @@ locals {
     APP_ORIGIN            = "https://${local.app_host}", PUBLIC_API = "https://${local.api_host}",
     OIDC_ISSUER           = var.oidc_issuer, OIDC_CLIENT_ID = var.oidc_client_id, OIDC_REDIRECT = "https://${local.api_host}/api/auth/oidc/callback",
     WORM_BUCKET           = aws_s3_bucket.worm.id, WORM_RETENTION_DAYS = tostring(var.worm_retention_days), AWS_REGION = var.region,
-    AUDIT_SIGNING_KMS_KEY = aws_kms_alias.audit.arn, DEPLOYMENT = var.env == "staging" ? "staging" : "production",
+    AUDIT_SIGNING_KMS_KEY = local.audit_key_arn, AUDIT_VERIFY_KMS_KEYS = local.external_audit_key ? aws_kms_key.audit.arn : "", DEPLOYMENT = var.env == "staging" ? "staging" : "production",
     OUTBOX_TRANSPORT      = var.messaging ? "aws" : "off", OUTBOX_EMAIL_FROM = var.messaging ? "Tessera <tessera@${local.notify_domain}>" : "",
     OUTBOX_SES_CONFIG_SET = var.messaging ? aws_sesv2_configuration_set.notify[0].configuration_set_name : "",
     SMS_INBOUND_TOPIC_ARN = var.messaging ? aws_sns_topic.sms_inbound[0].arn : "",
