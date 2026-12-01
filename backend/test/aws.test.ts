@@ -3,14 +3,18 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, generateKeyPairSync, sign as ecSign } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { sign, kmsDecrypt } from '../src/aws.ts';
-import { S3Worm } from '../src/worm.ts';
+import { S3Worm, kmsSigner, hmacSigner, writeCheckpoint, verifyCheckpoints, LocalWorm } from '../src/worm.ts';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 process.env.AWS_ACCESS_KEY_ID = 'AKIDTEST'; process.env.AWS_SECRET_ACCESS_KEY = 'secret'; process.env.AWS_REGION = 'us-west-2';
 const seen: any[] = []; const objects = new Map<string, { body: string; headers: any }>();
 const plain = randomBytes(32);
+const ec = generateKeyPairSync('ec', { namedCurve: 'P-256' }); const KEY_ARN = 'arn:aws:kms:us-west-2:111122223333:key/audit';
 const mock = http.createServer(async (req, res) => {
   let body = ''; for await (const c of req) body += c;
   seen.push({ method: req.method, url: req.url, headers: req.headers, body });
@@ -18,6 +22,14 @@ const mock = http.createServer(async (req, res) => {
     const j = JSON.parse(body);
     if (j.CiphertextBlob !== 'Y2lwaGVy' || j.EncryptionContext?.app !== 'tessera') { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ __type: 'InvalidCiphertextException' })); }
     res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ Plaintext: plain.toString('base64') }));
+  }
+  if (req.headers['x-amz-target'] === 'TrentService.Sign') {
+    const j = JSON.parse(body);
+    if (j.SigningAlgorithm !== 'ECDSA_SHA_256' || j.MessageType !== 'RAW') { res.writeHead(400); return res.end('{}'); }
+    res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ KeyId: KEY_ARN, Signature: ecSign('sha256', Buffer.from(j.Message, 'base64'), ec.privateKey).toString('base64') }));
+  }
+  if (req.headers['x-amz-target'] === 'TrentService.GetPublicKey') {
+    res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ KeyId: KEY_ARN, KeySpec: 'ECC_NIST_P256', PublicKey: ec.publicKey.export({ format: 'der', type: 'spki' }).toString('base64') }));
   }
   const u = new URL(req.url!, 'http://x'); const key = decodeURIComponent(u.pathname.replace(/^\/worm\/?/, ''));
   if (req.method === 'PUT') {
@@ -67,7 +79,7 @@ test('S3 write-once store: compliance lock for six years, no overwrite, paged li
   assert.equal(await w.get('checkpoint-000000000002.json'), '{"n":2}');
 });
 
-test('production refuses to start without KMS, database TLS, the write-once bucket or the signing key', async () => {
+test('production refuses to start without KMS, database TLS, the write-once bucket or the KMS signing key', async () => {
   // asynchronous child: the mock KMS lives in this process and must keep answering
   const run = (extra: Record<string, string>) => new Promise<{ stdout: string; stderr: string }>((resolve) => {
     const c = spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', '-e', "import('./src/env.ts').then((m) => console.log('KEK', m.env.KEK_HEX))"],
@@ -78,7 +90,40 @@ test('production refuses to start without KMS, database TLS, the write-once buck
   assert.match((await run({ KEK_HEX: '11'.repeat(32) })).stderr, /KEK_KMS_CIPHERTEXT/);
   assert.match((await run({ KEK_KMS_CIPHERTEXT: 'Y2lwaGVy' })).stderr, /PGSSL=1/);
   assert.match((await run({ KEK_KMS_CIPHERTEXT: 'Y2lwaGVy', PGSSL: '1' })).stderr, /WORM_BUCKET/);
-  assert.match((await run({ KEK_KMS_CIPHERTEXT: 'Y2lwaGVy', PGSSL: '1', WORM_BUCKET: 'b' })).stderr, /AUDIT_SIGNING_KEY_HEX/);
-  const ok = await run({ KEK_KMS_CIPHERTEXT: 'Y2lwaGVy', PGSSL: '1', WORM_BUCKET: 'b', AUDIT_SIGNING_KEY_HEX: '22'.repeat(32) });
+  assert.match((await run({ KEK_KMS_CIPHERTEXT: 'Y2lwaGVy', PGSSL: '1', WORM_BUCKET: 'b' })).stderr, /AUDIT_SIGNING_KMS_KEY/);
+  assert.match((await run({ KEK_KMS_CIPHERTEXT: 'Y2lwaGVy', PGSSL: '1', WORM_BUCKET: 'b', AUDIT_SIGNING_KEY_HEX: '22'.repeat(32) })).stderr, /AUDIT_SIGNING_KMS_KEY/, 'production accepted an HMAC signing key');
+  const ok = await run({ KEK_KMS_CIPHERTEXT: 'Y2lwaGVy', PGSSL: '1', WORM_BUCKET: 'b', AUDIT_SIGNING_KMS_KEY: 'alias/tessera-audit' });
   assert.equal(ok.stdout.trim(), 'KEK ' + plain.toString('hex'), 'master key not unwrapped from KMS at startup: ' + ok.stderr);
+});
+
+/* Phase 6: checkpoints signed by an asymmetric KMS key, verified with the public key alone */
+test('KMS-signed audit checkpoints: verify with the public key, old HMAC checkpoints still check, forgeries fail', async () => {
+  const head = { seq: 10, hash: 'h10' }; let count = 10;
+  const db = { query: async (q: string, p?: any[]) => {
+    if (/order by seq desc limit 1/.test(q)) return { rows: [{ seq: head.seq, hash: head.hash }] };
+    if (/audit\.verify/.test(q)) return { rows: [{ ok: true }] };
+    if (/max\(seq\)/.test(q)) return { rows: [{ m: head.seq }] };
+    if (/where seq = \$1/.test(q)) return { rows: [{ hash: p![0] === 10 ? 'h10' : p![0] === 20 ? 'h20' : '?' }] };
+    if (/where seq <= \$1/.test(q)) return { rows: [{ count: p![0] }] };
+    return { rows: [{ count }] };
+  } };
+  const store = new LocalWorm(mkdtempSync(join(tmpdir(), 'tessera-kms-')));
+  const hmac = hmacSigner(randomBytes(32)), kms = kmsSigner('alias/tessera-audit');
+  await writeCheckpoint(db, store, { write: hmac, verify: [hmac] });           // written before the switch
+  head.seq = 20; head.hash = 'h20'; count = 20;
+  const cp = await writeCheckpoint(db, store, { write: kms, verify: [kms, hmac] });
+  assert.equal(cp!.alg, 'ES256-KMS'); assert.equal(cp!.kid, KEY_ARN);
+  const signReq = seen.find((x) => x.headers['x-amz-target'] === 'TrentService.Sign');
+  assert.match(signReq.headers.authorization, /\/us-west-2\/kms\/aws4_request/);
+  const v = await verifyCheckpoints(db, store, { write: null, verify: [kmsSigner('alias/tessera-audit'), hmac] });
+  assert.equal(v.ok, true, v.problems.join('; ')); assert.equal(v.alg, 'ES256-KMS');
+  // an auditor with only the public key cannot check the old HMAC checkpoint, and says so
+  const pubOnly = await verifyCheckpoints(db, store, { write: null, verify: [kmsSigner('alias/tessera-audit')] });
+  assert.match(pubOnly.problems.join(';'), /HS256, and no HS256 key/);
+  // a checkpoint re-signed with any other EC key is rejected
+  const other = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const forged = { ...cp!, count: 999, sig: ecSign('sha256', Buffer.from(JSON.stringify(['ES256-KMS', 20, 'h20', 999, cp!.at, cp!.prev])), other.privateKey).toString('base64') };
+  const s2 = new LocalWorm(mkdtempSync(join(tmpdir(), 'tessera-kms-')));
+  await s2.put('checkpoint-000000000020.json', JSON.stringify(forged));
+  assert.match((await verifyCheckpoints(db, s2, { write: null, verify: [kms] })).problems.join(';'), /signature invalid/);
 });

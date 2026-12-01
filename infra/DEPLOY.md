@@ -9,6 +9,7 @@ This runbook takes Tessera from this repository to a running service at `https:/
 | **Business associate agreements** | Sign the AWS BAA (AWS Artifact, in the console) and BAAs with your identity provider and any messaging provider **before any real patient data** is loaded. Synthetic data needs none. |
 | **HIPAA-eligible services only** | Everything this uses is on AWS's HIPAA-eligible list: ECS Fargate, ECR, RDS, S3, KMS, Secrets Manager, ALB, WAF, CloudFront, CloudWatch, CloudTrail, Route 53, ACM, AWS Backup and SNS. |
 | **Domain** | A domain in Route 53 that you control, e.g. `bayview-health.org`. The app and API must share it (`app.` and `api.`), because the session cookie is SameSite=Strict. |
+| **Messaging (optional)** | Pager, email and SMS stay queued until you turn on `messaging` (step 9). That needs the AWS BAA, SES production access and, for US SMS, a registered toll-free or 10DLC number. |
 | **Identity provider** | An OpenID Connect app in Okta or Entra ID: a web app with authorization code and PKCE, redirect URI `https://api.<domain>/api/auth/oidc/callback`, `preferred_username` set to the Tessera username, and MFA required, so the token's `amr` includes `mfa`. |
 | **Who runs this** | Someone with administrator rights in the AWS account, using short-lived credentials (AWS IAM Identity Center / SSO), not access keys. |
 
@@ -23,8 +24,8 @@ This runbook takes Tessera from this repository to a running service at `https:/
    └───────────┬────────────┘
      public subnets │ 8787
    ┌────────────────┴──────────────┐
-   │ ECS Fargate: tessera-api ×2   │──▶ KMS (unwrap master key), Secrets Manager, S3 Object Lock (audit
-   │ private subnets, no public IP │    checkpoints), CloudWatch: all through VPC endpoints
+   │ ECS Fargate: tessera-api ×2   │──▶ KMS (unwrap master key, sign audit checkpoints), Secrets Manager,
+   │ private subnets, no public IP │    S3 Object Lock, CloudWatch, SES/SNS: all through VPC endpoints
    └────────────────┬──────────────┘──▶ NAT ─▶ identity provider (only egress to the internet)
                     │ 5432 (TLS forced)
    ┌────────────────┴──────────────┐
@@ -138,8 +139,35 @@ aws cloudfront create-invalidation --distribution-id $(terraform -chdir=infra/te
 - `https://api.<domain>/api/health` returns `{"ok":true}`. The load balancer itself checks `/api/ready` (database, keys and audit) on every task.
 - `https://app.<domain>` shows "Sign in with your organisation". Sign in as the administrator from step 6.
 - In the app, open **Audit log → Verify chain**: the chain is intact and checkpoints match. The first checkpoint is written within five minutes.
-- In CloudTrail, find the `Decrypt` event on the master key from the task role, once per task start.
+- In CloudTrail, find the `Decrypt` event on the master key from the task role, once per task start, and a `Sign` event on the audit key every five minutes.
+- An auditor can check the checkpoints without signing rights: `npm run audit:verify` needs only `kms:GetPublicKey` on `$(terraform output -raw audit_signing_key)`.
 - Confirm the alarm-email subscription SNS sent you.
+
+## 9. Turn on messaging (when the BAA covers it)
+
+1. In the SES console (us-west-2), request production access, so mail is not limited to verified addresses.
+2. For US SMS, register an origination identity in AWS End User Messaging (toll-free number or 10DLC campaign), then raise the SNS SMS spending limit if the $100 a month cap in `messaging.tf` is too low.
+3. Set `messaging = true` in `terraform.tfvars` and apply. This creates the `notify.<domain>` sending identity with DKIM, SPF and DMARC records, the configuration set, the SES and SNS endpoints and the task permissions. It also switches the API to `OUTBOX_TRANSPORT=aws`.
+4. Give staff contact details. Administrators edit email and mobile under Users & roles, or use `create-user --email --sms`.
+5. Check: Audit log shows `message-send` rows. Queued messages from before step 3 go out within a minute.
+
+## 10. The iPhone app (live build)
+
+```bash
+cd ios
+xcodebuild -project TesseraHealth.xcodeproj -scheme TesseraHealth -configuration Release TESSERA_LIVE_URL=https://app.<domain> archive -archivePath build/Tessera.xcarchive
+```
+
+The live build opens `https://app.<domain>` with nothing stored on the phone. Distribute it through Apple Business Manager (custom app) or TestFlight for the pilot; App Store review needs a demo account on a test environment.
+
+## 11. Connecting outside apps (SMART on FHIR)
+
+Apps find the endpoints at `https://api.<domain>/fhir/r4/.well-known/smart-configuration`. To add an app:
+1. Record its name, scopes and exact redirect addresses in Hospital configuration → Data exchange.
+2. Complete the security review.
+3. Approve it.
+
+Patients and clinicians then connect it from the app's own sign-in button, see a consent screen, and can disconnect it under Connected apps. Population exports use `GET /fhir/r4/Patient/$export` with an approved app's token. They cover only what that user may see, and the files are deleted after 24 hours.
 
 ## Day 2
 
@@ -154,7 +182,8 @@ aws cloudfront create-invalidation --distribution-id $(terraform -chdir=infra/te
 
 ## What this does not do yet
 
-- **The iPhone app:** it still runs the offline demo. A live build needs `TESSERA_CONFIG.apiBase` set in `ios/` and App Store distribution.
-- **Outbox delivery:** pager, email and SMS messages are queued in `app.outbox`, but no worker sends them. It needs a messaging provider covered by a BAA.
-- **Signing-key separation:** the audit signing key is in Secrets Manager under the same account. For stronger separation, move it to a KMS asymmetric key or to a separate security account.
+- **App Store distribution of the iPhone app:** the live build is ready (step 10); publishing it needs your Apple developer account.
+- **Inbound SMS:** replies such as "C to confirm" are not read; STOP opt-outs are handled by SNS.
+- **Signing-key separation:** the audit key is a KMS key in the same account. For stronger separation, create it in a separate security account and grant the task role `kms:Sign` across accounts.
+- **SMART refresh tokens and `_since` exports** are not supported yet.
 - **Infrastructure cost:** two NAT gateways, a Multi-AZ RDS instance and two Fargate tasks come to roughly **US$300–400 a month** before traffic. Use `nat_gateways = 1` and a smaller database class to cut that for a pilot.

@@ -54,3 +54,13 @@ variable "worm_retention_days" {
   type        = number
   default     = 2190
 }
+variable "messaging" {
+  description = "Deliver pager, email and SMS through Amazon SES and SNS. Turn on only once the AWS BAA is signed and SES production access is granted (DEPLOY.md). Off: messages stay queued in the database."
+  type        = bool
+  default     = false
+}
+variable "notify_subdomain" {
+  description = "Email is sent from tessera@<notify_subdomain>.<domain>, with DKIM records in Route 53."
+  type        = string
+  default     = "notify"
+}

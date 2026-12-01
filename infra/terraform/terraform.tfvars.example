@@ -7,3 +7,4 @@ oidc_client_id    = "0oa1b2c3d4EXAMPLE"
 alarm_email       = "oncall@bayview-health.org"
 # db_instance_class = "db.t4g.medium"
 # nat_gateways      = 2
+# messaging         = true                       # after the AWS BAA and SES production access (DEPLOY.md)

@@ -1479,3 +1479,14 @@ html.m .topbar .theme-switch{display:none}
 @media (prefers-color-scheme: light){:root:not([data-theme="dark"]) .entry .e-mosaic{--m1:#a7f3d0;--m2:#6ee7b7;--m3:#34d399;--m4:#d1fae5;--m0:#ffffff}}
 :root[data-theme="light"] .entry .e-mosaic{--m1:#a7f3d0;--m2:#6ee7b7;--m3:#34d399;--m4:#d1fae5;--m0:#ffffff}
 .entry .e-mosaic .g0{background:var(--m0,#ffffff12)}.entry .e-mosaic .g1{background:var(--m1,#065f46)}.entry .e-mosaic .g2{background:var(--m2,#047857)}.entry .e-mosaic .g3{background:var(--m3,#10b981)}.entry .e-mosaic .g4{background:var(--m4,#6ee7b7)}
+
+/* SMART consent screen (Phase 6) */
+.consent-lede{max-width:62ch;line-height:1.55;margin:0 0 14px}
+.consent-form fieldset{border:1px solid var(--line);border-radius:var(--radius);padding:6px 14px 10px;margin:0 0 12px;max-width:640px}
+.consent-form legend{padding:0 6px;font-size:13px;color:var(--muted)}
+.consent-scope{display:grid;grid-template-columns:auto 1fr;column-gap:10px;align-items:start;padding:10px 0;border-bottom:1px solid var(--line);cursor:pointer}
+.consent-scope:last-child{border-bottom:0}
+.consent-scope input{margin-top:3px;width:18px;height:18px;accent-color:var(--t1,var(--accent))}
+.consent-scope .sub{grid-column:2;font-size:12px}
+.consent-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:6px}
+.consent-actions .btn{min-width:120px;min-height:44px}

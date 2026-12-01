@@ -17,10 +17,11 @@ export async function rotate(db: pg.Pool | pg.Client, from: Kms, to: Kms) {
     await c.query('begin');
     for (const r of (await c.query('select id, dek_wrapped from app.patients for update')).rows) { await c.query('update app.patients set dek_wrapped = $2 where id = $1', [r.id, to.wrap(from.unwrap(r.dek_wrapped))]); n++; }
     for (const r of (await c.query('select name, wrapped from app.keys for update')).rows) { await c.query('update app.keys set wrapped = $2 where name = $1', [r.name, to.wrap(from.unwrap(r.wrapped))]); n++; }
+    for (const r of (await c.query('select id_hash, key_wrapped from app.export_jobs where key_wrapped is not null for update')).rows) { await c.query('update app.export_jobs set key_wrapped = $2 where id_hash = $1', [r.id_hash, to.wrap(from.unwrap(r.key_wrapped))]); n++; }
     for (const r of (await c.query('select id, totp_secret_enc from app.users for update')).rows) { await c.query('update app.users set totp_secret_enc = $2 where id = $1', [r.id, to.wrap(from.unwrap(r.totp_secret_enc))]); n++; }
     await c.query('delete from app.oidc_pending'); // sign-ins in progress simply restart
     // check: everything opens with the new key and not with the old one
-    for (const r of (await c.query('select dek_wrapped as w from app.patients union all select wrapped from app.keys union all select totp_secret_enc from app.users')).rows) to.unwrap(r.w);
+    for (const r of (await c.query('select dek_wrapped as w from app.patients union all select wrapped from app.keys union all select totp_secret_enc from app.users union all select key_wrapped from app.export_jobs where key_wrapped is not null')).rows) to.unwrap(r.w);
     await c.query('commit');
     return n;
   } catch (e) { await c.query('rollback'); throw e; } finally { if (c.release) c.release(); }

@@ -31,6 +31,8 @@ export async function run(opts = {}) {
       if (el.tagName === 'SELECT') { if (!el.value || el.required) { const o = [...el.options].find((x) => x.value); if (o) el.value = o.value; } return; }
       if (el.type === 'checkbox') { if (el.required) el.checked = true; return; }
       if (el.value && !el.required) return; if (el.value) return;
+      if (el.type === 'email') { el.value = 'qa.sweep@example.org'; return; }
+      if (el.type === 'tel') { el.value = '+14155550100'; return; }
       if (el.type === 'number') el.value = el.min && +el.min > 0 ? el.min : '2';
       else if (el.type === 'date') el.value = '1980-05-04';
       else if (el.pattern === '[0-9]{10}') el.value = '4155550100';

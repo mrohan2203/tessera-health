@@ -22,7 +22,9 @@ async function as(u: string) {
   const b = await app.inject({ method: 'POST', url: '/api/auth/mfa', headers: { ...H, cookie: ck(a) }, payload: { code: totp(creds[u].totpSecret) } });
   return ck(b);
 }
-const PUBLIC = new Set(['GET /api/health', 'GET /api/ready', 'GET /fhir/r4/metadata', 'GET /api/auth/config', 'GET /api/auth/oidc/start', 'GET /api/auth/oidc/callback', 'POST /api/auth/password', 'POST /api/auth/mfa', 'POST /api/auth/logout']);
+const PUBLIC = new Set(['GET /api/health', 'GET /api/ready', 'GET /fhir/r4/metadata', 'GET /api/auth/config', 'GET /api/auth/oidc/start', 'GET /api/auth/oidc/callback', 'POST /api/auth/password', 'POST /api/auth/mfa', 'POST /api/auth/logout',
+  // SMART on FHIR (Phase 6): discovery, the browser's start of the flow, and the token swap, which is authenticated by the one-time code and PKCE (phase6.test.ts)
+  'GET /fhir/r4/.well-known/smart-configuration', 'GET /api/smart/authorize', 'POST /api/smart/token']);
 const fill = (url: string) => url.replace(/:id/g, 'P01').replace(/:type/g, 'Patient');
 const LEAK = /stack|at [A-Za-z]+ \(|node_modules|syntax error|pg_|relation "|column "|SELECT |TypeError|ReferenceError/i;
 

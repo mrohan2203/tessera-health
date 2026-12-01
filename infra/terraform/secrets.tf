@@ -1,5 +1,6 @@
 # Secrets Manager, encrypted with the data key. ECS injects them into the containers at start; nothing is
-# baked into the image. Two values are set by hand (DEPLOY.md), never by Terraform:
+# baked into the image. Audit checkpoints are signed by a KMS key (kms.tf), not a secret here.
+# Two values are set by hand (DEPLOY.md), never by Terraform:
 #   kek_ciphertext      - the master key as KMS ciphertext (made by KMS; its plaintext never exists here)
 #   oidc_client_secret  - from Okta or Entra ID
 resource "random_password" "owner" {
@@ -12,7 +13,6 @@ resource "random_password" "app" {
 }
 resource "random_id" "index_key" { byte_length = 32 }
 resource "random_id" "pepper" { byte_length = 32 }
-resource "random_id" "audit_sign" { byte_length = 32 }
 
 locals {
   generated = {
@@ -20,7 +20,6 @@ locals {
     app_password       = random_password.app.result
     index_key_hex      = random_id.index_key.hex
     session_pepper_hex = random_id.pepper.hex
-    audit_signing_hex  = random_id.audit_sign.hex
   }
   manual = ["kek_ciphertext", "oidc_client_secret"]
 }

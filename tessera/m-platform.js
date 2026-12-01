@@ -151,13 +151,13 @@
   VIEWS.interop = () => {
     const x = S().interop; const q = S().audit.filter((e) => e.action === 'hie-query').length;
     const us = x.uscdi.map(([n, ok]) => `<tr><td>${esc(n)}</td><td>${ok ? pill('ok', 'Exposed') : pill('warn', 'Gap')}</td></tr>`);
-    const apps = x.apps.map((a) => `<tr><td><b>${esc(a.name)}</b><span class="sub">${esc(a.kind)}</span></td><td class="mono" style="font-size:12px">${esc(a.scopes)}</td><td>${statePill(/Approved/.test(a.status) ? 'Approved' : /Revoked/.test(a.status) ? 'Denied' : 'Pending')}<span class="sub">${esc(a.status)}</span></td><td>${/Pending/.test(a.status) ? `<button class="btn small primary" data-act="app-ok" data-id="${a.id}">Approve</button> ` : ''}${/Approved|Pending/.test(a.status) ? `<button class="btn small danger" data-act="app-revoke" data-id="${a.id}">Revoke</button>` : ''}</td></tr>`);
+    const apps = x.apps.map((a) => `<tr><td><b>${esc(a.name)}</b><span class="sub">${esc(a.kind)}</span></td><td class="mono" style="font-size:12px">${esc(a.scopes)}${(a.redirect || []).map((x) => `<span class="sub">→ ${esc(x)}</span>`).join('')}</td><td>${statePill(/Approved/.test(a.status) ? 'Approved' : /Revoked/.test(a.status) ? 'Denied' : 'Pending')}<span class="sub">${esc(a.status)}</span></td><td>${/Pending/.test(a.status) ? `<button class="btn small primary" data-act="app-ok" data-id="${a.id}">Approve</button> ` : ''}${/Approved|Pending/.test(a.status) ? `<button class="btn small danger" data-act="app-revoke" data-id="${a.id}">Revoke</button>` : ''}</td></tr>`);
     const jobs = x.jobs.map((j) => `<tr><td><b>${esc(j.kind)}</b><span class="sub">${esc(j.resources)}</span></td><td>${esc(j.when)}</td><td>${statePill(j.status === 'Completed' ? 'Completed' : 'Scheduled')}</td><td>${j.status !== 'Completed' ? `<button class="btn small" data-act="job-run" data-id="${j.id}">Run now</button>` : ''}</td></tr>`);
     return { title: 'Data exchange', sub: 'US interoperability: FHIR R4, SMART on FHIR, USCDI, TEFCA · replaces Olir One\'s ABDM (India) module', body:
       tiles([['R4', 'FHIR version'], [x.uscdi.filter((u) => u[1]).length + '/' + x.uscdi.length, 'USCDI v3 classes exposed'], [x.apps.filter((a) => /Approved/.test(a.status)).length, 'SMART apps approved'], [q, 'Network queries (this demo)']]) +
       `<div class="grid-2">${panel('FHIR endpoint', `<dl class="kv" style="margin:0"><div><dt>Base URL</dt><dd class="mono" style="margin:0;font-size:12px">${esc(x.base)}</dd></div><div><dt>Authorization</dt><dd style="margin:0">SMART on FHIR (OAuth 2.0, PKCE)</dd></div><div><dt>Patient Access API</dt><dd style="margin:0">${pill('ok', 'Enabled')} CMS-9115-F</dd></div><div><dt>TEFCA</dt><dd style="margin:0">${pill('warn', 'QHIN onboarding (simulated)')}</dd></div></dl><p class="kpi-note">Every API read is written to the same audit log as screen access, with the app as the actor. Information-blocking exceptions (21st Century Cures Act) are recorded per request.</p>`)}
       ${panel('USCDI v3 coverage', table(['Data class', 'Status'], us), '', true)}</div>` +
-      panel('SMART on FHIR apps', table(['App', 'Scopes', 'Status', ''], apps), '<span class="kpi-note">New apps need a security review before patients can connect them</span>', true) +
+      panel('SMART on FHIR apps', table(['App', 'Scopes and return addresses', 'Status', ''], apps), '<span class="kpi-note">New apps need a security review before patients can connect them</span>', true) +
       panel('Bulk and payer exchange', table(['Job', 'When', 'Status', ''], jobs), '', true) };
   };
   Object.assign(ACT, {
@@ -167,4 +167,57 @@
   });
 
   Object.assign(T.counts, { interop: () => { const n = S().interop.apps.filter((a) => /Pending/.test(a.status)).length; return n ? `<span class="count">${n}</span>` : ''; } });
+
+  /* ======================= SMART consent and connected apps (Phase 6) =======================
+     An outside app sent the user here through /api/smart/authorize. They see who is asking and for
+     what, can leave scopes out, and approve or decline; then the browser goes back to the app. Connected
+     apps lists every approval with a Revoke button. Live mode only: the demo has no outside apps. */
+  const LIVE = () => !!(T.store && T.store.live);
+  const fmtWhen = (t) => (t ? new Date(t).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '—');
+  VIEWS.consent = (u, args) => {
+    const id = args.join('-');
+    if (!LIVE()) return { title: 'Connect an app', sub: 'SMART on FHIR', body: '<div class="banner info"><p>Apps connect to the live Tessera service. The demo has no outside apps.</p></div>' };
+    const c = UI.consent;
+    if (!c || c.id !== id) {
+      UI.consent = { id, loading: true };
+      T.liveApi('GET', '/api/smart/request/' + encodeURIComponent(id)).then((r) => { if (UI.consent && UI.consent.id === id) { UI.consent = r.ok ? { id, req: r.data } : { id, error: r.data.error || 'This request could not be loaded.' }; render(); } });
+      return { title: 'Connect an app', sub: 'Checking the request…', body: '<p class="muted">Loading…</p>' };
+    }
+    if (c.loading) return { title: 'Connect an app', sub: 'Checking the request…', body: '<p class="muted">Loading…</p>' };
+    if (c.error) return { title: 'Connect an app', sub: 'SMART on FHIR', body: `<div class="banner warn"><p>${esc(c.error)}</p></div><p><a class="btn" href="#apps">Connected apps</a></p>` };
+    if (c.done) return { title: 'Connect an app', sub: 'Returning to the app…', body: `<p>${esc(c.done)}</p>` };
+    const r = c.req;
+    const items = r.scopes.map((x, i) => `<label class="consent-scope"><input type="checkbox" name="scope" value="${esc(x.scope)}" checked> <span>${esc(x.text)}</span><span class="sub mono">${esc(x.scope)}</span></label>`).join('');
+    return { title: 'Connect an app', sub: 'SMART on FHIR · your decision is recorded in the audit log', body:
+      panel(`${esc(r.app.name)} wants to connect`,
+        `<p class="consent-lede"><b>${esc(r.app.name)}</b> <span class="muted">· ${esc(r.app.kind)}</span> is asking to read ${r.patientContext ? 'your health record' : 'records on your behalf'}. It was reviewed and approved by the hospital. It will return to <b class="mono">${esc(r.redirectHost)}</b>.</p>
+        <form data-form="smart-decide" class="consent-form">
+          <fieldset><legend>Untick anything you do not want to share</legend>${items}</fieldset>
+          <p class="kpi-note">${r.patientContext ? 'The app can read, not change, what you allow, for one hour at a time. You can disconnect it at any time under Connected apps.' : 'The app acts as you, with your role and only for patients you are allowed to see. It can read, not change. You can disconnect it at any time under Connected apps.'}</p>
+          <div class="consent-actions"><button class="btn primary" name="decision" value="approve">Allow</button><button class="btn" name="decision" value="decline">Don't allow</button></div>
+        </form>`) };
+  };
+  FORMS['smart-decide'] = (f, form) => {
+    const c = UI.consent; if (!c || !c.req) return;
+    const approve = f.decision === 'approve';
+    const scopes = [...form.querySelectorAll('input[name="scope"]:checked')].map((x) => x.value);
+    if (approve && !scopes.length) { toast('Tick at least one item, or choose Don\'t allow.'); return; }
+    T.liveApi('POST', '/api/smart/decision', { id: c.id, approve, scopes }).then((r) => {
+      if (!r.ok) { UI.consent = { id: c.id, error: r.data.error || 'Not saved.' }; render(); return; }
+      UI.consent = { id: c.id, done: approve ? 'Allowed. Taking you back to the app…' : 'Not allowed. Taking you back to the app…' }; render();
+      location.assign(r.data.redirect);
+    });
+  };
+  VIEWS.apps = () => {
+    if (!LIVE()) return { title: 'Connected apps', sub: 'SMART on FHIR', body: '<div class="banner info"><p>Apps you connect to the live Tessera service appear here, with a button to disconnect each one. The demo has none.</p></div>' };
+    if (!UI.grants || UI.grants.stale) { const keep = UI.grants && UI.grants.list; UI.grants = { list: keep, loading: true }; T.liveApi('GET', '/api/smart/grants').then((r) => { UI.grants = { list: r.ok ? r.data.grants : [], error: r.ok ? '' : (r.data.error || 'Could not load.') }; render(); }); }
+    const g = UI.grants.list || [];
+    const rows = g.map((x) => `<tr><td><b>${esc(x.app)}</b><span class="sub">Connected ${esc(fmtWhen(x.grantedAt))}</span></td><td>${x.scopes.map((t) => `<span class="sub">${esc(t)}</span>`).join('')}</td><td>${x.revokedAt ? `${pill('warn', 'Disconnected')}<span class="sub">${esc(fmtWhen(x.revokedAt))}</span>` : `${pill('ok', 'Connected')}<span class="sub">Last token ${esc(fmtWhen(x.lastUsed))}</span>`}</td><td>${x.revokedAt ? '' : `<button class="btn small danger" data-act="grant-revoke" data-id="${x.id}">Disconnect</button>`}</td></tr>`);
+    return { title: 'Connected apps', sub: 'Apps you allowed to read through the FHIR API', body: UI.grants.loading && !UI.grants.list ? '<p class="muted">Loading…</p>' :
+      (g.length ? panel(`Your connections · ${g.filter((x) => !x.revokedAt).length} active`, table(['App', 'Can read', 'Status', ''], rows), '<span class="kpi-note">Disconnecting ends the app\'s access tokens at once</span>', true) : '<div class="banner info"><p>You have not connected any apps.</p></div>') };
+  };
+  ACT['grant-revoke'] = (d) => { T.liveApi('POST', `/api/smart/grants/${d.id}/revoke`, {}).then((r) => { toast(r.ok ? 'Disconnected. The app can no longer read your data.' : (r.data.error || 'Not disconnected.')); UI.grants = { list: UI.grants && UI.grants.list, stale: true }; render(); }); };
+  T.extraRoutes = T.extraRoutes || {};
+  ['doctor', 'nurse', 'pharmacist', 'patient'].forEach((r) => { const x = (T.extraRoutes[r] = T.extraRoutes[r] || []); x.push('consent', 'apps'); });
+  T.after.push((u, route) => { if (route !== 'consent') UI.consent = null; if (route !== 'apps') UI.grants = null; });
 })(window.Tessera);

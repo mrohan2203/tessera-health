@@ -18,7 +18,67 @@ The prototype enforces its security rules in the browser. This folder holds the 
 | 4b · Interfaces | FHIR API, notifications, privacy analytics over the server audit log | **Done** (local) |
 | 5a · Hardening | Identity provider, rate limits, single-use codes, write-once audit, key rotation, backup and restore drill, monitoring, security probe, load test, threat model | **Done** (local) |
 | 5b · Deployment | AWS us-west-2: ECS Fargate, RDS, KMS, S3 Object Lock, WAF, CloudFront, CloudWatch, CloudTrail, AWS Backup | **Ready to deploy** (written and validated; not applied) |
-| After 5b | BAAs, independent penetration test, formal HIPAA risk analysis, iPhone live build, outbox delivery | Open |
+| 6 · Remaining code gaps | KMS-signed audit checkpoints, outbox delivery (SES/SNS), SMART consent screen, FHIR bulk export, live iPhone build | **Done** (local; messaging off until BAAs) |
+| After 6 | Apply to AWS, BAAs, independent penetration test, formal HIPAA risk analysis, App Store distribution | Open (needs you) |
+
+## Phase 6: the remaining code gaps
+
+### Audit checkpoints signed by AWS KMS ([`src/worm.ts`](src/worm.ts), [`src/aws.ts`](src/aws.ts))
+
+- **Production signs with an asymmetric KMS key** (ECC P-256, `AUDIT_SIGNING_KMS_KEY`). The private half never leaves KMS and only the API's task role may call `kms:Sign`; administrators cannot.
+- **Verifying needs no secret.** `npm run audit:verify` checks each signature against the public key (`kms:GetPublicKey`), so an auditor can check the chain without the power to forge a checkpoint.
+- **Older checkpoints still verify.** Each checkpoint records its algorithm (`HS256` or `ES256-KMS`); development keeps the HMAC key. Production refuses to start without the KMS key, and a plaintext HMAC key alone is not accepted.
+
+### Delivering the outbox ([`src/outbox.ts`](src/outbox.ts), migration 017)
+
+- **Fan-out:** a message to a role becomes one delivery per active person, so a retry never re-sends to someone who already got it.
+- **Claiming:** deliveries are claimed with `FOR UPDATE SKIP LOCKED`, so several API instances can run the worker (every 20 seconds) and each delivery goes out once.
+- **Addresses** are looked up at send time and never logged or audited:
+  - Staff: `users.email` and `users.sms`, which only administrators see and edit. Each change is audited without the address.
+  - Patients: the mobile number in the encrypted record, through `app.message_contact`. It answers only the delivery worker.
+- **Providers:** Amazon SES for email, and Amazon SNS (transactional SMS) for pager and SMS, signed with SigV4 and no SDK.
+- **Failures:** temporary failures back off for 1, 2, 4, 8, 16 and 32 minutes, then stop at 6 attempts. A rejected address fails at once, and no address on file means the delivery is skipped.
+- **Audit and alarms:** every outcome writes an audit row (`message-send`), and a final failure raises a CloudWatch alarm.
+- **Transport setting:** `OUTBOX_TRANSPORT` is `log` in development (nothing is sent), `off` by default in production (messages queue), and `aws` once the BAA covers messaging.
+
+### SMART on FHIR with a consent screen (migration 018)
+
+- **Discovery:** `/fhir/r4/.well-known/smart-configuration`.
+- **Authorize:** `GET /api/smart/authorize` checks the app is approved, the redirect address is registered for it, PKCE S256 is present, and `aud` and the scopes are valid. Until the app and its redirect are proven genuine, errors are shown on Tessera's own page, never redirected.
+- **Consent:** the browser lands on `#consent-<id>` in the app. The signed-in user sees the app, where it will return, and each scope in plain language. They can untick scopes, approve or decline.
+- **Token:** `POST /api/smart/token` (form-encoded, any origin, no cookies) swaps the 60-second, single-use code for a one-hour token, after checking the PKCE verifier, client and redirect. A code used twice revokes the grant and every token it issued.
+- **Connected apps:** every approval is listed under Connected apps (`#apps`), with Disconnect, which ends the app's tokens at once.
+
+### FHIR Bulk Data export (migration 019)
+
+- **Kick-off:** `GET /fhir/r4/Patient/$export` or `/fhir/r4/$export`, with `Prefer: respond-async` and an optional `_type`.
+- **What it covers:** exactly what the caller could read one patient at a time (role, care relationships, row-level security, projection and the app's scopes), with one audit row per patient included.
+- **Status:** `$export-status/<id>` returns 202 while the job runs, then the manifest. `DELETE` cancels the job or deletes its files.
+- **Files:** NDJSON, encrypted with a key made for the job. Only the person who started the export can poll it or download the files.
+- **Expiry:** after 24 hours the files and the job key are deleted.
+- **Not supported:** `_since` is refused rather than half-supported.
+
+### Live iPhone build ([`../ios`](../ios))
+
+- **How to build it:** set `TESSERA_LIVE_URL=https://app.<domain>` when building. The app then opens the deployed Tessera instead of the bundled demo.
+- **Why it works unchanged:** the app is on the same site as the API, so the SameSite=Strict cookie, the content security policy and the identity-provider sign-in work as they do in a browser.
+- **Nothing stays on the phone:** a non-persistent web store means the session ends when the app closes, and a cover hides the screen in the app switcher.
+- **Offline:** the app shows a retry page, not cached data.
+
+### Verified
+
+- **Backend tests:** 83 of 83, including 12 new Phase 6 tests (`phase6.test.ts`) and a KMS signing test against a mock KMS with a real P-256 key.
+- **Browser, headless** (`e2e/phase6_test.py`, 13 checks):
+  - Consent: an app's request arrives before sign-in and the user lands back on the consent screen; one scope unticked gives a narrowed token; Disconnect ends the token; Don't allow returns `access_denied`.
+  - Contact details: an administrator edits staff contact details, and a malformed number is refused.
+- **Earlier suites still pass:**
+  - Live end-to-end: all pass.
+  - Live workflows: 68 of 74, with 6 expected demo-only failures.
+  - Demo workflows: 74 of 74.
+  - Page sweep: 227 pages with 0 issues, in light and in dark.
+  - Theme audit: 0 contrast issues.
+- **Fixed along the way:** after signing in, a consent request that was already in the address bar did not redraw, so the user stayed on the code screen.
+- **iPhone:** the live build was signed in to the local API on the iPhone 18 Pro simulator (password, then authenticator code) and showed the nurse's live unit board.
 
 ## Phase 5b: deployment to AWS (us-west-2)
 
@@ -75,7 +135,7 @@ The runbook is [`../infra/DEPLOY.md`](../infra/DEPLOY.md), and the infrastructur
 
 ### Write-once audit checkpoints ([`src/worm.ts`](src/worm.ts))
 
-- **What a checkpoint holds:** every 5 minutes, and on `npm run audit:checkpoint`, the chain's head (last row number, its hash, the row count) is signed with `AUDIT_SIGNING_KEY_HEX`, a key the database never holds. Each checkpoint also signs the one before it.
+- **What a checkpoint holds:** every 5 minutes, and on `npm run audit:checkpoint`, the chain's head (last row number, its hash, the row count) is signed with a key the database never holds: an asymmetric AWS KMS key in production (Phase 6), `AUDIT_SIGNING_KEY_HEX` in development. Each checkpoint also signs the one before it.
 - **Where it goes:** a file created exclusively and made read-only (`backend/.worm/` locally). In production, an S3 bucket with Object Lock in compliance mode.
 - **What verification catches** (`npm run audit:verify`, and the admin's Verify chain button):
   - someone with schema rights rebuilding the whole chain, which the chain check alone misses;

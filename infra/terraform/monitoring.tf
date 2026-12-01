@@ -31,8 +31,19 @@ resource "aws_cloudwatch_log_metric_filter" "server_errors" {
     value     = "1"
   }
 }
+resource "aws_cloudwatch_log_metric_filter" "outbox_failed" {
+  name           = "outbox-delivery-failed"
+  log_group_name = aws_cloudwatch_log_group.api.name
+  pattern        = "{ $.msg = \"outbox delivery failed\" }"
+  metric_transformation {
+    name      = "OutboxDeliveryFailed"
+    namespace = "Tessera"
+    value     = "1"
+  }
+}
 locals {
   alarms = {
+    outbox-failed    = { ns = "Tessera", metric = "OutboxDeliveryFailed", stat = "Sum", threshold = 0, period = 300, dims = {} }
     audit-checkpoint = { ns = "Tessera", metric = "AuditCheckpointFailed", stat = "Sum", threshold = 0, period = 300, dims = {} }
     api-5xx          = { ns = "Tessera", metric = "Api5xx", stat = "Sum", threshold = 10, period = 300, dims = {} }
     unhealthy-hosts  = { ns = "AWS/ApplicationELB", metric = "UnHealthyHostCount", stat = "Maximum", threshold = 0, period = 60, dims = { TargetGroup = aws_lb_target_group.api.arn_suffix, LoadBalancer = aws_lb.api.arn_suffix } }

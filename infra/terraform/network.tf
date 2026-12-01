@@ -146,7 +146,7 @@ resource "aws_security_group" "endpoints" {
 
 # Private paths to AWS services
 resource "aws_vpc_endpoint" "interface" {
-  for_each            = toset(["kms", "secretsmanager", "ecr.api", "ecr.dkr", "logs", "sts"])
+  for_each            = toset(concat(["kms", "secretsmanager", "ecr.api", "ecr.dkr", "logs", "sts"], var.messaging ? ["email", "sns"] : []))
   vpc_id              = aws_vpc.main.id
   service_name        = "com.amazonaws.${var.region}.${each.key}"
   vpc_endpoint_type   = "Interface"

@@ -28,4 +28,13 @@ rsync -a --delete \
   printf '<style>:root{padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}body{margin:0}</style>\n'
   # Fonts load without blocking first paint (the app works offline with system fonts)
   sed 's#<link rel="stylesheet" href="https://fonts.googleapis.com\([^"]*\)">#<link rel="stylesheet" href="https://fonts.googleapis.com\1" media="print" onload="this.media=\x27all\x27">#' "$SRC/index.html"; } > "$DST/index.html"
+# Live build: TESSERA_LIVE_URL (an Xcode build setting or environment variable) makes the app open the
+# deployed Tessera instead of the bundled demo. Empty means the offline demo.
+LIVE="${TESSERA_LIVE_URL:-}"
+case "$LIVE" in
+  ''|https://*|http://localhost*|http://127.0.0.1*) ;;
+  *) echo "error: TESSERA_LIVE_URL must be https:// (or http://localhost for development)" >&2; exit 1 ;;
+esac
+printf '{"liveURL": "%s"}\n' "$(printf '%s' "$LIVE" | sed 's/["\\]//g')" > "$DST/native-config.json"
+[ -n "$LIVE" ] && echo "Live build: opens $LIVE" || echo "Demo build: offline, synthetic data"
 echo "Synced web app into $DST"

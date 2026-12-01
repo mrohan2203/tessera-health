@@ -12,8 +12,9 @@ import cookie from '@fastify/cookie';
 import { appPool, withAudit, auditOnly, type Actor } from './db.ts';
 import { kms, sealWithKek, decText, decJson, openWithKek, blindIndex, verifyPassword, totpStep, newSessionToken, sessionHash } from './crypto.ts';
 import { take } from './ratelimit.ts';
-import { LocalWorm, S3Worm, writeCheckpoint, verifyCheckpoints } from './worm.ts';
-export const auditKey = () => (env.AUDIT_SIGNING_KEY_HEX ? Buffer.from(env.AUDIT_SIGNING_KEY_HEX, 'hex') : null);
+import { LocalWorm, S3Worm, writeCheckpoint, verifyCheckpoints, auditSigners } from './worm.ts';
+let signers: ReturnType<typeof auditSigners> | undefined;
+export const auditKey = () => (signers === undefined ? (signers = auditSigners(env)) : signers); // one KMS public-key fetch per process
 export const worm = () => (env.WORM_BUCKET ? new S3Worm(env.WORM_BUCKET, env.WORM_RETENTION_DAYS) : new LocalWorm(env.WORM_DIR));
 import { pkce, randomState, authorizeUrl, exchange, verifyIdToken } from './oidc.ts';
 import { metrics, logLine } from './observe.ts';
@@ -22,8 +23,10 @@ import { COLLS, ARRAY_COLLS, readable, check, RuleError, type Coll } from './rec
 import { encField, newDek, patientToken } from './crypto.ts';
 import { POLICY, ORG_ROLES, project, projectItem } from './policy.ts';
 import { relationsFor } from './care.ts';
-import { FHIR_TYPES, capability, patient, resourcesFor, bundle, outcome, allows } from './fhir.ts';
+import { FHIR_TYPES, capability, patient, resourcesFor, bundle, outcome, allows, narrowScopes, describeScope, smartConfiguration } from './fhir.ts';
+import { createHash, randomBytes } from 'node:crypto';
 import { analyse } from './sentinel.ts';
+import { startWorker, logTransport, awsTransport } from './outbox.ts';
 import { readFileSync } from 'node:fs';
 const UNIT_GROUPS: Record<string, string[]> = JSON.parse(readFileSync(new URL('../seed/initial-state.json', import.meta.url), 'utf8')).unitGroups || {};
 
@@ -36,6 +39,8 @@ const AUDIT_ROLES = new Set(['admin', 'quality']);
 export function build() {
   const app = Fastify({ logger: false, trustProxy: true, bodyLimit: 512 * 1024 });
   app.register(cookie);
+  // OAuth token requests are form-encoded (RFC 6749); parsed here rather than with another package
+  app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string', bodyLimit: 8192 }, (_req: any, body: any, done: any) => done(null, Object.fromEntries(new URLSearchParams(String(body)))));
   const routes: string[] = []; app.addHook('onRoute', (r) => { routes.push(`${Array.isArray(r.method) ? r.method.join(',') : r.method} ${r.url}`); }); (app as any).routesList = routes;
 
   /* Rate limits (Phase 5): sign-in per address, the API per session or address, FHIR per token. */
@@ -67,9 +72,15 @@ export function build() {
     if (env.PRODUCTION) reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     const origin = req.headers.origin;
     if (req.url.startsWith('/fhir/')) { // token API for outside apps: any origin, no cookies across sites, read-only
-      reply.header('Access-Control-Allow-Origin', '*').header('Access-Control-Allow-Headers', 'Authorization').header('Access-Control-Allow-Methods', 'GET');
+      reply.header('Access-Control-Allow-Origin', '*').header('Access-Control-Allow-Headers', 'Authorization, Prefer, Accept').header('Access-Control-Allow-Methods', 'GET, DELETE').header('Access-Control-Expose-Headers', 'Content-Location, X-Progress, Retry-After, Expires');
       if (req.method === 'OPTIONS') return reply.code(204).send();
+      if (req.method === 'DELETE' && /^\/fhir\/r4\/\$export-status\//.test(req.url)) return; // cancelling or deleting a bulk export is the one non-read
       if (req.method !== 'GET') return reply.code(405).send({ resourceType: 'OperationOutcome', issue: [{ severity: 'error', code: 'not-supported', diagnostics: 'Read-only API' }] });
+      return;
+    }
+    if (req.url.split('?')[0] === '/api/smart/token') { // called by outside apps: any origin, never with cookies; PKCE proves the caller
+      reply.header('Access-Control-Allow-Origin', '*').header('Access-Control-Allow-Headers', 'Content-Type').header('Access-Control-Allow-Methods', 'POST');
+      if (req.method === 'OPTIONS') return reply.code(204).send();
       return;
     }
     if (origin === env.APP_ORIGIN) reply.header('Access-Control-Allow-Origin', origin).header('Access-Control-Allow-Credentials', 'true').header('Vary', 'Origin');
@@ -340,13 +351,14 @@ export function build() {
      insurance, lab, pathology and radiology a projection for their job; quality de-identified tokens.
      Each patient disclosed gets its own audit row; opening a chart later writes its own view-chart row. */
   const projectPharm = (p: any) => ({ id: p.id, token: p.token, name: p.name, mrn: p.mrn, age: p.age, sex: p.sex, dept: p.dept, unit: p.unit, bed: p.bed, status: p.status, code: p.code, attending: p.attending, weightKg: p.weightKg, heightCm: p.heightCm, allergies: p.allergies, allergiesUnknown: p.allergiesUnknown, meds: p.meds, labs: (p.labs || []).filter((l: any) => /creatinine|egfr|potassium|inr/i.test(l.test)), _projection: 'medication-profile' });
-  const directory = async (c: any) => (await c.query("select id, name, username, role, dept, unit, title, status from app.users order by id")).rows.map((u: any) => u.role === 'patient' ? { ...u, name: null } : u);
+  // Administrators also see staff contact details (for pager, email and SMS); nobody else does
+  const directory = async (c: any, admin = false) => (await c.query(`select id, name, username, role, dept, unit, title, status${admin ? ', email, sms' : ''} from app.users order by id`)).rows.map((u: any) => u.role === 'patient' ? { ...u, name: null, email: undefined, sms: undefined } : u);
   app.get('/api/bootstrap', async (req: any, reply) => {
     const s = await requireUser(req, reply); if (!s) return;
     const cfg = { idleMinutes: env.IDLE_MINUTES, btgHours: env.BTG_HOURS };
     const censusRole = CHART_ROLES.has(s.role) || s.role === 'patient' || ORG_ROLES.includes(s.role);
     return withAudit(actor(s), req.ip, async (c, audit) => {
-      const users = await directory(c);
+      const users = await directory(c, s.role === 'admin');
       const now = (await c.query('select now() as n')).rows[0].n; // the changes feed starts here
       if (!censusRole) { const recs = await loadRecords(c, s, []); return { now, user: publicUser(s), users, patients: [], btg: [], config: cfg, ...recs }; }
       const { rows } = await c.query('select * from app.patients order by id');
@@ -557,10 +569,16 @@ export function build() {
     const key = String(w.key || ''), base = { coll: 'users', key };
     if (s.role !== 'admin') { await auditOnly(actor(s), ip, { action: 'write-users', resource: key, outcome: 'denied', detail: `role ${s.role}` }); return { ...base, ok: false, status: 403, error: 'Only administrators manage accounts.' }; }
     return withAudit(actor(s), ip, async (c, audit) => {
-      const u = (await c.query('select id, role, dept, unit, title, status from app.users where id = $1', [key])).rows[0];
+      const u = (await c.query('select id, role, dept, unit, title, status, email, sms from app.users where id = $1', [key])).rows[0];
       if (!u) return { ...base, ok: false, status: 404, error: 'No such account.' };
       const next = w.body || {}, current = { version: 0, body: u };
       for (const k of ['role', 'dept', 'unit']) if ((next[k] ?? null) !== (u[k] ?? null)) { audit({ action: 'write-users', resource: key, outcome: 'denied', detail: `direct ${k} change` }); return { ...base, ok: false, status: 403, error: 'Role and scope change only through an approved role request.', current }; }
+      for (const k of ['email', 'sms'] as const) if (k in next && (next[k] || null) !== (u[k] || null)) {
+        const v = next[k] ? String(next[k]).trim() : null;
+        if (v && !(k === 'email' ? /^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$/.test(v) && v.length <= 254 : /^\+[1-9]\d{7,14}$/.test(v))) return { ...base, ok: false, status: 400, error: k === 'email' ? 'Enter a valid email address.' : 'Enter the mobile number in international form, e.g. +14155550100.', current };
+        await c.query(`update app.users set ${k} = $2 where id = $1`, [key, v]);
+        audit({ action: 'user-contact', resource: key, detail: `${k} ${v ? 'set' : 'cleared'}` }); // never the address itself
+      }
       if (next.status && next.status !== u.status) {
         if (key === s.id) return { ...base, ok: false, status: 403, error: 'You cannot suspend your own account.', current };
         if (!['active', 'suspended'].includes(next.status)) return { ...base, ok: false, status: 400, error: 'Unknown status.' };
@@ -590,7 +608,10 @@ export function build() {
   app.get('/api/outbox', async (req: any, reply) => {
     const s = await requireUser(req, reply); if (!s) return;
     if (s.role !== 'admin') return reply.code(403).send({ error: 'Not permitted.' });
-    return withAudit(actor(s), req.ip, async (c, audit) => { const { rows } = await c.query('select * from app.outbox order by id desc limit 200'); audit({ action: 'view-outbox', detail: `${rows.length} messages` }); return { messages: rows }; });
+    return withAudit(actor(s), req.ip, async (c, audit) => { const { rows } = await c.query(`select o.id, o.channel, o.to_user, o.to_role, o.subject, o.body, o.created_at, o.sent_at,
+        count(d.id)::int as recipients, count(d.id) filter (where d.status = 'sent')::int as delivered, count(d.id) filter (where d.status = 'pending')::int as pending,
+        count(d.id) filter (where d.status = 'failed')::int as failed, count(d.id) filter (where d.status = 'skipped')::int as skipped
+        from app.outbox o left join app.deliveries d on d.outbox_id = o.id group by o.id order by o.id desc limit 200`); audit({ action: 'view-outbox', detail: `${rows.length} messages` }); return { messages: rows, transport: env.OUTBOX_TRANSPORT }; });
   });
 
   /* ---------- changes feed (Phase 4b) ----------
@@ -634,6 +655,118 @@ export function build() {
       return { access_token: token, token_type: 'Bearer', expires_in: 3600, scope: a.scopes, ...(patientApp ? { patient: s.patient_id } : {}), fhir_base: FHIR_BASE };
     });
   });
+  /* ---------- SMART on FHIR standalone launch with a consent screen (Phase 6) ----------
+     1. The app sends the user's browser to GET /api/smart/authorize (client_id, redirect_uri registered
+        for that app, scope, state, aud, PKCE S256 challenge).
+     2. Tessera checks all of it and sends the browser to the app's consent screen (#consent-<id>),
+        where the signed-in user sees who is asking, for what, and approves some or all of it, or declines.
+     3. The browser goes back to the app with a one-time code (valid 60 seconds), which the app swaps at
+        POST /api/smart/token, proving the PKCE verifier, for a one-hour token acting as that user.
+     Every decision is audited; every approval is a grant the user can revoke under Connected apps. */
+  const API_BASE = env.PUBLIC_API || `http://localhost:${env.API_PORT}`;
+  const appUrl = (hash: string) => env.APP_ORIGIN + '/' + (env.PRODUCTION ? '' : `?mode=live&api=${encodeURIComponent(API_BASE)}`) + hash;
+  const s256 = (v: string) => createHash('sha256').update(v).digest('base64url');
+  app.get('/fhir/r4/.well-known/smart-configuration', async (_req, reply) => reply.header('Content-Type', 'application/json').send(smartConfiguration(API_BASE)));
+  const roleFits = (a: any, role: string) => (/^patient\//.test(a.scopes) ? role === 'patient' : CHART_ROLES.has(role));
+  app.get('/api/smart/authorize', async (req: any, reply) => {
+    const q = req.query || {}; const clientId = String(q.client_id || ''), redirect = String(q.redirect_uri || '');
+    const page = (msg: string) => reply.code(400).header('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html><meta charset="utf-8"><title>Tessera</title><p style="font:16px system-ui;margin:2em">${msg.replace(/[<>&]/g, '')} Close this window and contact the app's support.</p>`);
+    const c = await appPool.connect(); let a: any;
+    try { a = (await interopApps(c)).find((x: any) => x.id === clientId); } finally { c.release(); }
+    // Until the client and its redirect are known to be genuine, errors are shown here, never redirected
+    if (!a || !/^Approved/.test(a.status)) { await auditOnly(null, req.ip, { action: 'smart-authorize', resource: clientId.slice(0, 40), outcome: 'denied', detail: a ? `app ${a.status}` : 'unknown app' }); return page('This app is not approved for this hospital.'); }
+    if (!(a.redirect || []).includes(redirect)) { await auditOnly(null, req.ip, { action: 'smart-authorize', resource: a.name, outcome: 'denied', detail: 'redirect address not registered' }); return page('This app sent an address Tessera does not recognise.'); }
+    const back = (err: string, desc: string) => { const u = new URL(redirect); u.searchParams.set('error', err); u.searchParams.set('error_description', desc); if (q.state) u.searchParams.set('state', String(q.state)); return reply.redirect(u.toString(), 302); };
+    if (q.response_type !== 'code') return back('unsupported_response_type', 'Only the authorization code flow is supported.');
+    if (q.code_challenge_method !== 'S256' || !/^[A-Za-z0-9_-]{43,128}$/.test(String(q.code_challenge || ''))) return back('invalid_request', 'PKCE with S256 is required.');
+    if (!q.state || String(q.state).length > 256) return back('invalid_request', 'state is required.');
+    if (q.aud && String(q.aud).replace(/\/$/, '') !== FHIR_BASE) return back('invalid_request', 'aud does not match this FHIR server.');
+    const scope = narrowScopes(String(q.scope || ''), a.scopes);
+    if (!scope.length) return back('invalid_scope', 'None of the requested scopes is approved for this app.');
+    const id = randomBytes(24).toString('base64url');
+    await appPool.query("delete from app.smart_requests where decision is null and created_at < now() - interval '15 minutes'");
+    await appPool.query('insert into app.smart_requests (id_hash, app_id, redirect_uri, scope, state, challenge) values ($1,$2,$3,$4,$5,$6)', [sessionHash(id), a.id, redirect, scope.join(' '), String(q.state), String(q.code_challenge)]);
+    return reply.redirect(appUrl(`#consent-${id}`), 302);
+  });
+  const pending = async (c: any, id: string) => (await c.query("select * from app.smart_requests where id_hash = $1 and decision is null and created_at > now() - interval '15 minutes'", [sessionHash(id)])).rows[0];
+  app.get('/api/smart/request/:id', async (req: any, reply) => {
+    const s = await requireUser(req, reply); if (!s) return;
+    return withAudit(actor(s), req.ip, async (c, audit) => {
+      const r = await pending(c, String(req.params.id)); const a = r && (await interopApps(c)).find((x: any) => x.id === r.app_id);
+      if (!r || !a || !/^Approved/.test(a.status)) { reply.code(404); return { error: 'This request has expired or was already answered. Start again from the app.' }; }
+      if (!roleFits(a, s.role)) { audit({ action: 'smart-consent', resource: a.name, outcome: 'denied', detail: `role ${s.role}` }); reply.code(403); return { error: /^patient\//.test(a.scopes) ? 'Only a patient can connect this app, from their own portal account.' : 'Your role cannot connect clinical apps.' }; }
+      return { app: { name: a.name, kind: a.kind }, redirectHost: new URL(r.redirect_uri).host, scopes: r.scope.split(' ').map((x: string) => ({ scope: x, text: describeScope(x) })), patientContext: s.role === 'patient' };
+    });
+  });
+  app.post('/api/smart/decision', async (req: any, reply) => {
+    const s = await requireUser(req, reply); if (!s) return;
+    const b = req.body || {}; const id = String(b.id || '');
+    return withAudit(actor(s), req.ip, async (c, audit) => {
+      const r = await pending(c, id); const a = r && (await interopApps(c)).find((x: any) => x.id === r.app_id);
+      if (!r || !a || !/^Approved/.test(a.status)) { reply.code(404); return { error: 'This request has expired or was already answered.' }; }
+      if (!roleFits(a, s.role)) { audit({ action: 'smart-consent', resource: a.name, outcome: 'denied', detail: `role ${s.role}` }); reply.code(403); return { error: 'Your role cannot connect this app.' }; }
+      const u = new URL(r.redirect_uri); u.searchParams.set('state', r.state);
+      const chosen = Array.isArray(b.scopes) ? r.scope.split(' ').filter((x: string) => b.scopes.includes(x)) : r.scope.split(' ');
+      if (!b.approve || !chosen.length) {
+        await c.query("update app.smart_requests set decision = 'declined', user_id = $2 where id_hash = $1", [r.id_hash, s.id]);
+        audit({ action: 'smart-consent', resource: a.name, outcome: 'declined', detail: 'declined by the user' });
+        u.searchParams.set('error', 'access_denied'); return { redirect: u.toString() };
+      }
+      const code = newSessionToken();
+      const g = (await c.query('insert into app.smart_grants (user_id, app_id, scopes) values ($1,$2,$3) returning id', [s.id, a.id, chosen.join(' ')])).rows[0];
+      await c.query("update app.smart_requests set decision = 'approved', user_id = $2, granted_scope = $3, code_hash = $4, code_expires_at = now() + interval '60 seconds', grant_id = $5 where id_hash = $1", [r.id_hash, s.id, chosen.join(' '), sessionHash(code), g.id]);
+      audit({ action: 'smart-consent', resource: a.name, purpose: PURPOSE[s.role], detail: `approved ${chosen.join(' ')}${chosen.length < r.scope.split(' ').length ? ' (some scopes left out)' : ''}` });
+      u.searchParams.set('code', code); return { redirect: u.toString() };
+    });
+  });
+  app.post('/api/smart/token', async (req: any, reply) => {
+    const b = req.body || {};
+    const err = (code: number, e: string, d: string): [number, any] => [code, { error: e, error_description: d }];
+    const send = ([code, body]: [number, any]) => reply.code(code).header('Content-Type', 'application/json').header('Pragma', 'no-cache').send(body);
+    if (b.grant_type !== 'authorization_code') return send(err(400, 'unsupported_grant_type', 'Only authorization_code is supported.'));
+    const code = String(b.code || '');
+    const out = await withAudit(null, req.ip, async (c, audit): Promise<[number, any]> => {
+      const r = code ? (await c.query('select * from app.smart_requests where code_hash = $1 for update', [sessionHash(code)])).rows[0] : null;
+      if (!r) { audit({ action: 'smart-token', outcome: 'denied', detail: 'unknown code' }); return err(400, 'invalid_grant', 'Code is invalid.'); }
+      if (r.code_used_at) { // a replayed code: the first exchange may have been stolen, so end everything it gave out
+        await c.query('update app.fhir_tokens set revoked_at = now() where grant_id = $1 and revoked_at is null', [r.grant_id]);
+        await c.query('update app.smart_grants set revoked_at = now() where id = $1 and revoked_at is null', [r.grant_id]);
+        audit({ action: 'smart-token', resource: r.app_id, outcome: 'denied', detail: 'code used twice: grant and its tokens revoked' }); return err(400, 'invalid_grant', 'Code was already used.');
+      }
+      await c.query('update app.smart_requests set code_used_at = now() where id_hash = $1', [r.id_hash]);
+      if (new Date(r.code_expires_at) < new Date()) { audit({ action: 'smart-token', resource: r.app_id, outcome: 'denied', detail: 'code expired' }); return err(400, 'invalid_grant', 'Code has expired.'); }
+      if (b.client_id !== r.app_id || b.redirect_uri !== r.redirect_uri) { audit({ action: 'smart-token', resource: r.app_id, outcome: 'denied', detail: 'client or redirect mismatch' }); return err(400, 'invalid_grant', 'Client or redirect does not match.'); }
+      if (!b.code_verifier || s256(String(b.code_verifier)) !== r.challenge) { audit({ action: 'smart-token', resource: r.app_id, outcome: 'denied', detail: 'PKCE verifier wrong' }); return err(400, 'invalid_grant', 'code_verifier does not match.'); }
+      const u = (await c.query('select id, role, patient_id, status from app.users where id = $1', [r.user_id])).rows[0];
+      const a = (await interopApps(c)).find((x: any) => x.id === r.app_id);
+      if (!u || u.status !== 'active' || !a || !/^Approved/.test(a.status)) return err(400, 'invalid_grant', 'The account or the app is no longer active.');
+      const token = newSessionToken();
+      await c.query("insert into app.fhir_tokens (token_hash, app_id, user_id, scopes, expires_at, grant_id) values ($1,$2,$3,$4, now() + interval '1 hour', $5)", [sessionHash(token), a.id, u.id, r.granted_scope, r.grant_id]);
+      audit({ action: 'smart-token', resource: a.name, detail: `token for ${u.id}: ${r.granted_scope}` });
+      return [200, { access_token: token, token_type: 'Bearer', expires_in: 3600, scope: r.granted_scope, ...(u.role === 'patient' ? { patient: u.patient_id } : {}) }];
+    });
+    return send(out); // sent only after the audit rows are committed
+  });
+  /* Connected apps: what this user has approved, and revoking it */
+  app.get('/api/smart/grants', async (req: any, reply) => {
+    const s = await requireUser(req, reply); if (!s) return;
+    return withAudit(actor(s), req.ip, async (c, audit) => {
+      const apps = await interopApps(c);
+      const rows = (await c.query('select g.id, g.app_id, g.scopes, g.granted_at, g.revoked_at, max(t.created_at) as last_token from app.smart_grants g left join app.fhir_tokens t on t.grant_id = g.id where g.user_id = $1 group by g.id order by g.id desc limit 50', [s.id])).rows;
+      audit({ action: 'view-connected-apps', detail: `${rows.length} grants` });
+      return { grants: rows.map((g: any) => ({ id: g.id, app: (apps.find((a: any) => a.id === g.app_id) || { name: g.app_id }).name, scopes: g.scopes.split(' ').map(describeScope), grantedAt: g.granted_at, lastUsed: g.last_token, revokedAt: g.revoked_at })) };
+    });
+  });
+  app.post('/api/smart/grants/:id/revoke', async (req: any, reply) => {
+    const s = await requireUser(req, reply); if (!s) return;
+    return withAudit(actor(s), req.ip, async (c, audit) => {
+      const g = (await c.query('update app.smart_grants set revoked_at = now() where id = $1 and user_id = $2 and revoked_at is null returning app_id', [Number(req.params.id) || 0, s.id])).rows[0];
+      if (!g) { reply.code(404); return { error: 'No such connection.' }; }
+      const n = (await c.query('update app.fhir_tokens set revoked_at = now() where grant_id = $1 and revoked_at is null', [Number(req.params.id)])).rowCount;
+      audit({ action: 'smart-revoke', resource: g.app_id, detail: `${n} token(s) ended` });
+      return { ok: true };
+    });
+  });
   async function fhirCaller(req: any, reply: any) {
     const h = String(req.headers.authorization || '');
     const fail = (code: number, text: string) => { reply.code(code).header('Content-Type', 'application/fhir+json'); reply.send(outcome(code === 401 ? 'login' : 'forbidden', text)); return null; };
@@ -658,6 +791,107 @@ export function build() {
     if (k.s.role === 'pharmacist') p = projectPharm(p);
     return { row, p };
   }
+  /* ---------- FHIR Bulk Data export (Phase 6, Bulk Data Access 2.0) ----------
+     Kick-off: GET /fhir/r4/Patient/$export (or /fhir/r4/$export) with Prefer: respond-async, optional
+     _type. The export covers exactly what the caller could read one patient at a time: their role, care
+     relationships, row-level security, projection and the app's scopes. Each patient included gets
+     its own audit row, so the export shows in every patient's accounting of disclosures.
+     The job runs in the background; the files are NDJSON, encrypted with a key made for the job, and
+     only the person who started it can poll or download them. After 24 hours files and key are deleted. */
+  const EXPORT_HOURS = 24, EXPORT_CHUNK = 5000;
+  const info = (text: string) => ({ resourceType: 'OperationOutcome', issue: [{ severity: 'information', code: 'informational', diagnostics: text }] });
+  const expireExports = () => appPool.query(`with gone as (update app.export_jobs set status = 'expired', key_wrapped = null where status = 'complete' and completed_at < now() - make_interval(hours => $1) returning id_hash)
+    delete from app.export_files where job_hash in (select id_hash from gone)`, [EXPORT_HOURS]);
+  async function exportKickoff(req: any, reply: any) {
+    const k = await fhirCaller(req, reply); if (!k) return;
+    if (!/respond-async/.test(String(req.headers.prefer || ''))) return fhirSend(reply, outcome('invalid', 'Bulk export needs the header Prefer: respond-async.'), 400);
+    if (req.query._since) return fhirSend(reply, outcome('not-supported', '_since is not supported: every export is complete as of its transactionTime.'), 400);
+    if (req.query._outputFormat && !/^(application\/fhir\+ndjson|application\/ndjson|ndjson)$/.test(String(req.query._outputFormat))) return fhirSend(reply, outcome('not-supported', 'Only NDJSON output is supported.'), 400);
+    const asked = req.query._type ? String(req.query._type).split(',').map((x) => x.trim()).filter(Boolean) : [...FHIR_TYPES];
+    const unknown = asked.filter((t) => !(FHIR_TYPES as readonly string[]).includes(t));
+    if (unknown.length) return fhirSend(reply, outcome('not-supported', `Not supported: ${unknown.join(', ').slice(0, 100)}`), 400);
+    const types = asked.filter((t) => allows(k.scopes, t));
+    if (!types.length) return fhirSend(reply, outcome('forbidden', 'Scope does not include any of the requested types.'), 403);
+    await expireExports();
+    if ((await appPool.query("select 1 from app.export_jobs where user_id = $1 and status = 'in-progress' and requested_at > now() - interval '1 hour'", [k.s.id])).rowCount) {
+      reply.header('Retry-After', '30'); return fhirSend(reply, outcome('throttled', 'An export you started is still running.'), 429);
+    }
+    const id = randomBytes(24).toString('base64url'), dek = newDek();
+    await withAudit(actor(k.s), req.ip, async (c, audit) => {
+      await c.query('insert into app.export_jobs (id_hash, user_id, app, types, request_url, key_wrapped) values ($1,$2,$3,$4,$5,$6)', [sessionHash(id), k.s.id, k.app, types.join(','), FHIR_BASE + String(req.url).replace(/^\/fhir\/r4/, ''), kms.wrap(dek)]);
+      audit({ action: 'fhir-export-request', resource: types.join(','), purpose: PURPOSE[k.s.role], detail: k.app });
+    });
+    setImmediate(() => { runExport(id, k, types, dek).catch((e) => logLine({ msg: 'export failed', error: (e as Error).message })); });
+    reply.header('Content-Location', `${FHIR_BASE}/$export-status/${id}`);
+    return fhirSend(reply, info('Export started. Poll the Content-Location address.'), 202);
+  }
+  async function runExport(id: string, k: any, types: string[], dek: Buffer) {
+    const h = sessionHash(id);
+    try {
+      await withAudit(actor(k.s), 'bulk-export', async (c, audit) => {
+        const tx = (await c.query('select now() as n')).rows[0].n;
+        let pids: string[] = (await c.query('select id from app.patients order by id')).rows.map((r: any) => r.id); // row-level security decides
+        if (k.s.role === 'patient') pids = pids.filter((p) => p === k.s.patient_id);
+        const recs = (await loadRecords(c, k.s, pids, false)).records;
+        const by = new Map<string, any[]>(types.map((t) => [t, []]));
+        for (const pid of pids) {
+          const r = await fhirPatient(c, k, pid); if (!r) continue;
+          const list = [...(types.includes('Patient') ? [patient(r.p)] : []), ...resourcesFor(r.p, recs, new Set(types))];
+          for (const x of list) by.get(x.resourceType)?.push(x);
+          audit({ action: 'fhir-export', resource: types.join(','), patient_token: r.row.token, purpose: PURPOSE[k.s.role], detail: `${k.app}: ${list.length} resource(s)` });
+        }
+        for (const [t, all] of by) for (let i = 0, n = 1; i < all.length; i += EXPORT_CHUNK, n++) {
+          const part = all.slice(i, i + EXPORT_CHUNK);
+          await c.query('insert into app.export_files (job_hash, name, type, count, body_enc) values ($1,$2,$3,$4,$5)', [h, `${t}-${n}.ndjson`, t, part.length, encField(dek, part.map((x) => JSON.stringify(x)).join('\n') + '\n')]);
+        }
+        // cancelled while running: roll everything back (no files, no disclosure rows)
+        if (!(await c.query("update app.export_jobs set status = 'complete', completed_at = now(), transaction_time = $2, progress = 'done' where id_hash = $1 and status = 'in-progress'", [h, tx])).rowCount) throw Object.assign(new Error('cancelled'), { cancelled: true });
+      });
+    } catch (e: any) {
+      if (e.cancelled) return;
+      await appPool.query("update app.export_jobs set status = 'error', error = 'The export failed. Nothing was released.', key_wrapped = null where id_hash = $1 and status = 'in-progress'", [h]);
+      throw e;
+    }
+  }
+  app.get('/fhir/r4/Patient/$export', exportKickoff);
+  app.get('/fhir/r4/$export', exportKickoff);
+  async function exportJob(req: any, reply: any) {
+    const k = await fhirCaller(req, reply); if (!k) return null;
+    await expireExports();
+    const j = (await appPool.query('select * from app.export_jobs where id_hash = $1', [sessionHash(String(req.params.id))])).rows[0];
+    if (!j || j.user_id !== k.s.id) { fhirSend(reply, outcome('not-found', 'No such export.'), 404); return null; } // someone else's export does not exist for you
+    return { k, j };
+  }
+  app.get('/fhir/r4/$export-status/:id', async (req: any, reply) => {
+    const x = await exportJob(req, reply); if (!x) return; const { j } = x;
+    if (j.status === 'in-progress') return reply.code(202).header('X-Progress', 'in progress').header('Retry-After', '5').send();
+    if (j.status === 'error') return fhirSend(reply, outcome('exception', j.error || 'The export failed.'), 500);
+    if (j.status !== 'complete') return fhirSend(reply, outcome('not-found', `This export was ${j.status === 'expired' ? 'deleted after 24 hours' : 'cancelled'}.`), 404);
+    const files = (await appPool.query('select name, type, count from app.export_files where job_hash = $1 order by type, name', [j.id_hash])).rows;
+    return reply.code(200).header('Content-Type', 'application/json').header('Expires', new Date(new Date(j.completed_at).getTime() + EXPORT_HOURS * 3600e3).toUTCString())
+      .send({ transactionTime: j.transaction_time, request: j.request_url, requiresAccessToken: true, output: files.map((f: any) => ({ type: f.type, url: `${FHIR_BASE}/$export-file/${req.params.id}/${f.name}`, count: f.count })), error: [] });
+  });
+  app.get('/fhir/r4/$export-file/:id/:name', async (req: any, reply) => {
+    const x = await exportJob(req, reply); if (!x) return; const { k, j } = x;
+    if (j.status !== 'complete') return fhirSend(reply, outcome('not-found', 'This export is not available.'), 404);
+    const body = await withAudit(actor(k.s), req.ip, async (c, audit) => {
+      const f = (await c.query('select type, count, body_enc from app.export_files where job_hash = $1 and name = $2', [j.id_hash, String(req.params.name)])).rows[0];
+      if (!f) return null;
+      audit({ action: 'fhir-export-download', resource: `${f.type} (${f.count})`, purpose: PURPOSE[k.s.role], detail: k.app });
+      return decText(kms.unwrap(j.key_wrapped), f.body_enc);
+    });
+    if (!body) return fhirSend(reply, outcome('not-found', 'No such file.'), 404);
+    return reply.code(200).header('Content-Type', 'application/fhir+ndjson').send(body); // sent after the audit row commits
+  });
+  app.delete('/fhir/r4/$export-status/:id', async (req: any, reply) => {
+    const x = await exportJob(req, reply); if (!x) return; const { k, j } = x;
+    await withAudit(actor(k.s), req.ip, async (c, audit) => {
+      await c.query('delete from app.export_files where job_hash = $1', [j.id_hash]);
+      await c.query("update app.export_jobs set status = case when status in ('in-progress', 'complete') then 'cancelled' else status end, key_wrapped = null where id_hash = $1", [j.id_hash]);
+      audit({ action: 'fhir-export-delete', resource: j.types, detail: `${k.app}: ${j.status === 'in-progress' ? 'cancelled' : 'files deleted'}` });
+    });
+    return fhirSend(reply, info('Export deleted.'), 202);
+  });
   app.get('/fhir/r4/metadata', async (_req, reply) => fhirSend(reply, capability(FHIR_BASE)));
   app.get('/fhir/r4/:type/:id', async (req: any, reply) => {
     const k = await fhirCaller(req, reply); if (!k) return;
@@ -778,6 +1012,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       finally { await c.query('select pg_advisory_unlock(7151772)'); }
     } catch (e) { logLine({ msg: 'audit checkpoint failed', error: (e as Error).message }); } finally { c.release(); }
   };
+  if (env.OUTBOX_TRANSPORT !== 'off') startWorker(env.OUTBOX_TRANSPORT === 'aws' ? awsTransport(env.OUTBOX_EMAIL_FROM, env.OUTBOX_SES_CONFIG_SET) : logTransport);
   await cp(); setInterval(cp, 5 * 60000).unref(); // same site as the app on localhost, so the SameSite=Strict cookie is sent
   console.log(`Tessera API on http://localhost:${env.API_PORT} (app origin ${env.APP_ORIGIN})`);
 }

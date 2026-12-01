@@ -1242,6 +1242,10 @@
 "id": "APP-1",
 "kind": "Patient-facing (SMART)",
 "name": "Bayview Patient App",
+"redirect": [
+"https://patient-app.bayview.example/callback",
+"http://localhost:9750/callback"
+],
 "scopes": "patient/*.read",
 "status": "Approved"
 },
@@ -1249,6 +1253,10 @@
 "id": "APP-2",
 "kind": "Clinician (SMART EHR launch)",
 "name": "Cardiac risk calculator",
+"redirect": [
+"https://cardiac-risk.example.org/smart/callback",
+"http://localhost:9750/callback"
+],
 "scopes": "user/Observation.read user/Patient.read",
 "status": "Approved"
 },
@@ -1256,6 +1264,9 @@
 "id": "APP-3",
 "kind": "Patient-facing (SMART)",
 "name": "Third-party wellness app",
+"redirect": [
+"https://wellness.example.com/oauth/callback"
+],
 "scopes": "patient/*.read",
 "status": "Pending security review"
 }

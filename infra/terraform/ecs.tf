@@ -39,33 +39,43 @@ resource "aws_iam_role_policy" "exec_secrets" {
   ] })
 }
 # Task role: what the running API may do. Unwrap the master key (with its encryption context, see
-# kms.tf) and write and read audit checkpoints. Nothing else.
+# kms.tf), sign and write audit checkpoints, and (when messaging is on) send email from the notify
+# domain and SMS. Nothing else.
 resource "aws_iam_role" "task" {
   name               = "${local.name}-task"
   assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "ecs-tasks.amazonaws.com" }, Action = "sts:AssumeRole" }] })
 }
 resource "aws_iam_role_policy" "task" {
   role = aws_iam_role.task.id
-  policy = jsonencode({ Version = "2012-10-17", Statement = [
+  policy = jsonencode({ Version = "2012-10-17", Statement = concat([
     { Effect = "Allow", Action = "kms:Decrypt", Resource = aws_kms_key.master.arn, Condition = { StringEquals = { "kms:EncryptionContext:app" = "tessera", "kms:EncryptionContext:purpose" = "master-key" } } },
     { Effect = "Allow", Action = ["s3:PutObject", "s3:GetObject"], Resource = "${aws_s3_bucket.worm.arn}/checkpoint-*" },
     { Effect = "Allow", Action = "s3:ListBucket", Resource = aws_s3_bucket.worm.arn },
     { Effect = "Allow", Action = ["kms:GenerateDataKey", "kms:Decrypt"], Resource = aws_kms_key.data.arn, Condition = { StringEquals = { "kms:ViaService" = "s3.${var.region}.amazonaws.com" } } },
-  ] })
+    { Effect = "Allow", Action = ["kms:Sign", "kms:GetPublicKey"], Resource = aws_kms_key.audit.arn },
+    ], [for st in [
+      { Effect = "Allow", Action = "ses:SendEmail", Resource = [aws_sesv2_email_identity.notify[0].arn, aws_sesv2_configuration_set.notify[0].arn],
+      Condition = { StringLike = { "ses:FromAddress" = "*@${local.notify_domain}" } } },
+      # SMS publishes to phone numbers, which have no ARN; denying topics keeps this to direct SMS
+      { Effect = "Allow", Action = "sns:Publish", NotResource = "arn:aws:sns:*:*:*" },
+  ] : st if var.messaging]) })
 }
 
 locals {
   secret_env = merge(
-    { OWNER_PASSWORD        = aws_secretsmanager_secret.gen["owner_password"].arn, APP_PASSWORD = aws_secretsmanager_secret.gen["app_password"].arn,
-      INDEX_KEY_HEX         = aws_secretsmanager_secret.gen["index_key_hex"].arn, SESSION_PEPPER_HEX = aws_secretsmanager_secret.gen["session_pepper_hex"].arn,
-      AUDIT_SIGNING_KEY_HEX = aws_secretsmanager_secret.gen["audit_signing_hex"].arn, KEK_KMS_CIPHERTEXT = aws_secretsmanager_secret.manual["kek_ciphertext"].arn,
+    { OWNER_PASSWORD     = aws_secretsmanager_secret.gen["owner_password"].arn, APP_PASSWORD = aws_secretsmanager_secret.gen["app_password"].arn,
+      INDEX_KEY_HEX      = aws_secretsmanager_secret.gen["index_key_hex"].arn, SESSION_PEPPER_HEX = aws_secretsmanager_secret.gen["session_pepper_hex"].arn,
+      KEK_KMS_CIPHERTEXT = aws_secretsmanager_secret.manual["kek_ciphertext"].arn,
     OIDC_CLIENT_SECRET = aws_secretsmanager_secret.manual["oidc_client_secret"].arn },
   )
   plain_env = {
-    PGHOST      = aws_db_instance.pg.address, PGPORT = tostring(aws_db_instance.pg.port), PG_ADMIN_USER = "tessera_admin",
-    APP_ORIGIN  = "https://${local.app_host}", PUBLIC_API = "https://${local.api_host}",
-    OIDC_ISSUER = var.oidc_issuer, OIDC_CLIENT_ID = var.oidc_client_id, OIDC_REDIRECT = "https://${local.api_host}/api/auth/oidc/callback",
-    WORM_BUCKET = aws_s3_bucket.worm.id, WORM_RETENTION_DAYS = tostring(var.worm_retention_days), AWS_REGION = var.region,
+    PGHOST                = aws_db_instance.pg.address, PGPORT = tostring(aws_db_instance.pg.port), PG_ADMIN_USER = "tessera_admin",
+    APP_ORIGIN            = "https://${local.app_host}", PUBLIC_API = "https://${local.api_host}",
+    OIDC_ISSUER           = var.oidc_issuer, OIDC_CLIENT_ID = var.oidc_client_id, OIDC_REDIRECT = "https://${local.api_host}/api/auth/oidc/callback",
+    WORM_BUCKET           = aws_s3_bucket.worm.id, WORM_RETENTION_DAYS = tostring(var.worm_retention_days), AWS_REGION = var.region,
+    AUDIT_SIGNING_KMS_KEY = aws_kms_alias.audit.arn,
+    OUTBOX_TRANSPORT      = var.messaging ? "aws" : "off", OUTBOX_EMAIL_FROM = var.messaging ? "Tessera <tessera@${local.notify_domain}>" : "",
+    OUTBOX_SES_CONFIG_SET = var.messaging ? aws_sesv2_configuration_set.notify[0].configuration_set_name : "",
   }
   container = {
     image                  = "${aws_ecr_repository.api.repository_url}:${var.image_tag}"

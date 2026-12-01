@@ -102,3 +102,34 @@ export const outcome = (code: string, text: string) => ({ resourceType: 'Operati
 export function allows(scopes: string, type: string): boolean {
   return String(scopes || '').split(/\s+/).some((s) => { const m = /^(patient|user)\/(\*|[A-Za-z]+)\.(read|\*)$/.exec(s); return !!m && (m[2] === '*' || m[2] === type); });
 }
+
+/* ---------- SMART scopes (Phase 6) ---------- */
+const LABEL: Record<string, string> = { Patient: 'demographics (name, date of birth, contact details)', Observation: 'lab results and vital signs', Condition: 'problems and diagnoses', AllergyIntolerance: 'allergies', MedicationRequest: 'medications', DocumentReference: 'signed clinical notes' };
+const parse = (s: string) => { const m = /^(patient|user)\/(\*|[A-Za-z]+)\.(read|rs|\*)$/.exec(s); return m && (m[2] === '*' || (FHIR_TYPES as readonly string[]).includes(m[2])) ? { ctx: m[1], type: m[2] } : null; };
+/* What the app asked for, kept only where the administrator approved it; SMART v2 ".rs" reads as ".read".
+   Anything else (launch/patient, openid, fhirUser, offline_access, writes) is not granted. */
+export function narrowScopes(requested: string, approved: string): string[] {
+  const ok = String(approved || '').split(/\s+/).map(parse).filter(Boolean) as { ctx: string; type: string }[];
+  const out: string[] = [];
+  for (const s of String(requested || '').split(/\s+/)) {
+    const p = parse(s); if (!p) continue;
+    if (!ok.some((a) => a.ctx === p.ctx && (a.type === '*' || a.type === p.type))) continue;
+    const norm = `${p.ctx}/${p.type}.read`; if (!out.includes(norm)) out.push(norm);
+  }
+  return out;
+}
+/* Plain-language line for the consent screen */
+export function describeScope(s: string) {
+  const p = parse(s); if (!p) return s;
+  if (p.type === '*') return p.ctx === 'patient' ? 'Read your whole health record: details, results, problems, allergies, medications and notes' : 'Read the whole record of patients you are allowed to see';
+  return p.ctx === 'patient' ? `Read your ${LABEL[p.type]}` : `Read ${LABEL[p.type]} for patients you are allowed to see`;
+}
+export function smartConfiguration(api: string) {
+  return {
+    issuer: api, authorization_endpoint: `${api}/api/smart/authorize`, token_endpoint: `${api}/api/smart/token`,
+    grant_types_supported: ['authorization_code'], response_types_supported: ['code'], code_challenge_methods_supported: ['S256'],
+    token_endpoint_auth_methods_supported: ['none'],
+    scopes_supported: ['patient/*.read', 'user/*.read', ...FHIR_TYPES.flatMap((t) => [`patient/${t}.read`, `user/${t}.read`])],
+    capabilities: ['launch-standalone', 'client-public', 'context-standalone-patient', 'permission-patient', 'permission-user', 'permission-v1'],
+  };
+}

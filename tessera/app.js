@@ -136,7 +136,7 @@
       case 'billing': return [['Revenue cycle', [['home', 'Overview'], ['mywork', 'My work'], ['accounts', 'Accounts & claims'], ['estimates', 'Good faith estimates']]], ['Inpatient', [['discharge', 'Discharge']]]];
       case 'insurance': return [['Insurance desk', [['home', 'Overview'], ['mywork', 'My work'], ['insurance', 'Pre-auth & claims']]], ['Inpatient', [['discharge', 'Discharge']]]];
       case 'quality': return [['Quality', [['home', 'Overview'], ['mywork', 'My work'], ['measures', 'HEDIS measures'], ['gaps', 'Care gaps'], ['sdoh', 'Social needs (SDOH)'], ['alerts', 'Alert burden'], ['research', 'Research & cohorts']]], ['Safety', [['infection', 'Infection control'], ['incidents', 'Incidents'], ['report', 'Report incident']]]];
-      case 'patient': return [['My health', [['home', 'Home'], ['visits', 'Visits'], ['mytwin', 'My health twin'], ['myresults', 'Results'], ['mymeds', 'Medications'], ['bills', 'Bills'], ['vault', 'My vault'], ['myconsents', 'Consents'], ['people', 'Family updates'], ['access', 'Who viewed my record']]]];
+      case 'patient': return [['My health', [['home', 'Home'], ['visits', 'Visits'], ['mytwin', 'My health twin'], ['myresults', 'Results'], ['mymeds', 'Medications'], ['bills', 'Bills'], ['vault', 'My vault'], ['myconsents', 'Consents'], ['people', 'Family updates'], ['access', 'Who viewed my record'], ['apps', 'Connected apps']]]];
       default: return [];
     }
   }
@@ -639,9 +639,9 @@
   };
 
   VIEWS.users = (u) => {
-    const rows = S.users.map((x) => `<tr><td><b>${esc(x.name)}</b><span class="sub mono">${esc(x.username)}</span></td><td>${esc(ROLE_LABEL[x.role])}<span class="sub">${esc(x.role === 'doctor' ? DEPT[x.dept] : x.role === 'nurse' ? UNIT[x.unit] : x.title)}</span></td>
+    const rows = S.users.map((x) => `<tr><td><b>${esc(x.name)}</b><span class="sub mono">${esc(x.username)}</span>${x.email || x.sms ? `<span class="sub">${[x.email, x.sms].filter(Boolean).map(esc).join(' · ')}</span>` : ''}</td><td>${esc(ROLE_LABEL[x.role])}<span class="sub">${esc(x.role === 'doctor' ? DEPT[x.dept] : x.role === 'nurse' ? UNIT[x.unit] : x.title)}</span></td>
       <td>${x.mfa === 'Not enrolled' ? pill('warn', 'Not enrolled') : esc(x.mfa)}</td><td>${statePill(x.status)}</td><td>${x.lastSignIn === 0 ? 'Today' : `${-x.lastSignIn} d ago`}</td>
-      <td>${x.id === u.id ? '<span class="muted">You</span>' : `${x.status === 'active' ? `<button class="btn small danger" data-act="suspend" data-u="${x.id}">Suspend</button>` : `<button class="btn small" data-act="reactivate" data-u="${x.id}">Reactivate</button>`} <button class="btn small" data-act="role-change" data-u="${x.id}">Change role…</button>`}</td></tr>`);
+      <td>${x.role !== 'patient' ? `<button class="btn small" data-act="contact" data-u="${x.id}" title="Pager, email and SMS">Contact…</button> ` : ''}${x.id === u.id ? '<span class="muted">You</span>' : `${x.status === 'active' ? `<button class="btn small danger" data-act="suspend" data-u="${x.id}">Suspend</button>` : `<button class="btn small" data-act="reactivate" data-u="${x.id}">Reactivate</button>`} <button class="btn small" data-act="role-change" data-u="${x.id}">Change role…</button>`}</td></tr>`);
     const reqs = S.roleRequests.slice().reverse().map((r) => `<tr><td>${esc(U(r.user).name)}</td><td>${esc(r.fromLabel)} → <b>${esc(r.toLabel)}</b><span class="sub">${esc(r.why)}</span></td><td>${esc(U(r.by).name)}</td>
       <td>${r.status !== 'pending' ? pill(r.status === 'approved' ? 'ok' : r.status === 'withdrawn' ? '' : 'crit', r.status) : r.by === u.id ? `${pill('warn', 'Waiting for a second administrator')} <button class="btn small" data-act="withdraw" data-r="${r.id}">Withdraw</button>` : r.user === u.id ? pill('warn', 'Your own role: another administrator decides') : `<button class="btn small primary" data-act="approve" data-r="${r.id}">Approve</button> <button class="btn small" data-act="deny" data-r="${r.id}">Reject</button>`}</td></tr>`);
     return { title: 'Users & roles', sub: 'Role changes need a second administrator', body:
@@ -764,6 +764,9 @@
     'btg-review': (d) => { if (LIVE) return liveReview(d.g); const g = S.btg.find((x) => x.id === d.g); g.reviewed = true; audit('btg-review', { patient: P(g.patient), detail: 'appropriate' }); save(); render(); },
     suspend: (d) => { const x = U(d.u); x.status = 'suspended'; audit('user-suspend', { resource: x.id }); save(); render(); toast(`${x.name} suspended. Active sessions ended.`); },
     reactivate: (d) => { const x = U(d.u); x.status = 'active'; audit('user-reactivate', { resource: x.id }); save(); render(); },
+    contact: (d) => { const x = U(d.u); openModal({ title: `Contact details · ${x.name}`, form: 'contact', submit: 'Save', body: `<input type="hidden" name="u" value="${x.id}">
+      <div class="field"><label for="ce">Work email</label><input id="ce" name="email" type="email" autocomplete="off" value="${esc(x.email || '')}" placeholder="name@hospital.org"></div>
+      <div class="field"><label for="cs">Mobile for pager and SMS</label><input id="cs" name="sms" type="tel" autocomplete="off" inputmode="tel" value="${esc(x.sms || '')}" placeholder="+14155550100"><small>International form, starting with +. Messages carry no patient names or clinical values.</small></div>` }); },
     'role-change': (d) => { const x = U(d.u); openModal({ title: `Change role · ${x.name}`, form: 'role', submit: 'Request change', body: `<input type="hidden" name="u" value="${x.id}">
       <div class="field"><label for="rl">New role and scope</label><select id="rl" name="to" required><option value="">Choose</option>${Object.entries(DEPT).map(([k, v]) => `<option value="doctor:${k}">Physician · ${v}</option>`).join('')}${Object.entries(UNIT).map(([k, v]) => `<option value="nurse:${k}">Nurse · ${v}</option>`).join('')}<option value="pharmacist:">Pharmacist</option><option value="billing:">Billing</option><option value="quality:">Quality analyst</option><option value="admin:">Administrator</option></select></div>
       <div class="field"><label for="rw">Justification</label><textarea id="rw" name="why" required></textarea><small>A second administrator must approve before the change takes effect.</small></div>` }); },
@@ -776,6 +779,14 @@
   };
 
   const FORMS = {
+    contact: (f) => {
+      const x = U(f.u), email = String(f.email || '').trim(), sms = String(f.sms || '').replace(/[\s()-]/g, '');
+      if (sms && !/^\+[1-9]\d{7,14}$/.test(sms)) { toast('Enter the mobile number in international form, e.g. +14155550100.'); return; }
+      const done = () => { Object.assign(x, { email: email || undefined, sms: sms || undefined }); UI.modal = null; audit('user-contact', { resource: x.id, detail: 'contact details updated' }); save(); render(); toast(`Contact details saved for ${x.name}.`); };
+      if (!LIVE) return done();
+      T.liveApi('POST', '/api/records', { writes: [{ coll: 'users', key: x.id, version: 0, body: { role: x.role, dept: x.dept || null, unit: x.unit || null, status: x.status, email: email || null, sms: sms || null } }] })
+        .then((r) => { const w = r.ok && r.data.results[0]; if (w && w.ok) done(); else toast((w && w.error) || (r.data && r.data.error) || 'Not saved.'); });
+    },
     async login(f) {
       const u = S.users.find((x) => x.username === f.username.trim().toLowerCase());
       let ok = false;
@@ -1050,7 +1061,7 @@
     SEED.patients.splice(0, SEED.patients.length, ...d.patients.map(livePatient));
     S = withModules(freshState());
     if (!S.config) S.config = { idleMin: d.config.idleMinutes, btgHours: d.config.btgHours }; // the server's configuration record is the source; never write it from here
-    (d.users || []).forEach((x) => { const v = U(x.id); if (v) Object.assign(v, { role: x.role, dept: x.dept || undefined, unit: x.unit || undefined, title: x.title || v.title, status: x.status }, x.name ? { name: x.name } : {}); else S.users.push(Object.assign({}, x, { name: x.name || 'Patient' })); });
+    (d.users || []).forEach((x) => { const v = U(x.id); if (v) Object.assign(v, { role: x.role, dept: x.dept || undefined, unit: x.unit || undefined, title: x.title || v.title, status: x.status, email: x.email || undefined, sms: x.sms || undefined }, x.name ? { name: x.name } : {}); else S.users.push(Object.assign({}, x, { name: x.name || 'Patient' })); });
     liveUsersSnap = new Map(S.users.map((x) => [x.id, userKey(x)]));
     liveInstall(d);
     liveSince = d.now || new Date().toISOString();
@@ -1062,9 +1073,12 @@
     session = { userId: u.id, at: Date.now(), last: Date.now() };
     UI.live = { stage: 'in' }; UI.msg = ''; UI.liveChart = null;
     audit('sign-in', { detail: how === 'resume' ? 'session resumed (API cookie)' : 'password + authenticator (API)' });
+    let back = ''; try { back = sessionStorage.getItem('tessera-return') || ''; sessionStorage.removeItem('tessera-return'); } catch (e) {} // an app's consent request that arrived before sign-in
+    if (back && how !== 'resume' && /^#consent-[\w-]{20,64}$/.test(back)) { if (location.hash === back) render(); else location.hash = back.slice(1); return; } /* same hash: no hashchange event, so draw now */
     if (location.hash === '#home' || how === 'resume') render(); else location.hash = 'home';
   }
   async function liveBoot() {
+    if (/^#consent-[\w-]{20,64}$/.test(location.hash)) { try { sessionStorage.setItem('tessera-return', location.hash); } catch (e) {} }
     SEED0 = clone(SEED); SEED.patients.length = 0;
     S = withModules(freshState());
     UI.live = { stage: 'loading' };

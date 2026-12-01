@@ -54,19 +54,20 @@ This is a working threat model for the Tessera API and the app's live mode. It i
 | (a)(1) Emergency access procedure | Break-the-glass, time-limited, justified, reviewed |
 | (a)(1) Automatic logoff | 15-minute idle lock enforced by the server; 12-hour session limit |
 | (a)(1) Encryption and decryption | Envelope encryption of identifiers, clinical and operational records, backups |
-| (b) Audit controls | Every access and refusal audited in-transaction; append-only, hash-chained, signed write-once checkpoints; Privacy Sentinel |
+| (b) Audit controls | Every access and refusal audited in-transaction (FHIR reads, bulk exports per patient, app consents, message sends); append-only, hash-chained, KMS-signed write-once checkpoints; Privacy Sentinel |
 | (c)(1) Integrity | Server-side clinical rules, immutable signed and charted items, versions, no deletes, audit chain |
 | (d) Person or entity authentication | Password and authenticator (single-use codes), or the IdP with asserted MFA |
 | (e)(1) Transmission security | HTTPS with HSTS in production (TLS terminated at the load balancer); Secure cookies when `NODE_ENV=production` |
 
 ## Residual risks and open items
 
-- **A full SMART on FHIR consent screen** (authorization code with user consent per app) is not built; tokens are issued to the signed-in user directly.
+- **SMART refresh tokens are not issued.** Apps get one-hour tokens and send the user back through consent; `offline_access` is not granted.
+- **New SMART apps need their redirect addresses registered** in the interop configuration before the hospital approves them.
 - **Rate limits are per instance.** Several instances need a shared store or the AWS WAF rate rule.
-- **The local master key is a file.** Production must use AWS KMS with key policies limiting who can decrypt, and CloudTrail on KMS use.
-- **Write-once storage is a local directory.** Production needs an S3 bucket with Object Lock (compliance mode) and a retention of at least 6 years.
-- **The outbox is not delivered yet.** The delivery worker must keep the "no identity" rule and use a BAA-covered provider.
+- **Development keys are files.** Production uses AWS KMS for the master key and checkpoint signing, and S3 Object Lock for checkpoints (Terraform in `infra/`); nothing is applied yet.
+- **Message delivery is off in production until the BAA covers it** (`messaging = false`). SMS in the US also needs a registered origination number (toll-free or 10DLC) before SNS will deliver.
+- **Inbound SMS replies ("Reply C to confirm") are not handled.** STOP opt-outs are honoured by SNS itself.
 - **No independent penetration test yet.** `probe.test.ts` is an automated check, not a substitute.
-- **Insider with database superuser and the signing key** could still forge history. Keep the signing key in a separate account and service (KMS asymmetric key or Secrets Manager with a separate principal), and alert on checkpoint gaps.
+- **Insider with database superuser and the API's task role** could have KMS sign a forged checkpoint while the role is held. Every `Sign` is in CloudTrail; for stronger separation move the signing key to a separate security account.
 - **Business associate agreements** are needed with AWS, the identity provider and the messaging provider before live data.
 - **Workforce, physical and administrative safeguards** (training, sanctions, contingency plan, device controls) are the covered entity's programme, not code.

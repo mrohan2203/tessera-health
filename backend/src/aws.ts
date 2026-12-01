@@ -2,6 +2,7 @@
    credentials from the ECS task role (or environment variables when run by hand).
    - KMS Decrypt: unwraps the master key once at startup (the key itself is stored only as KMS
      ciphertext; every unwrap is logged by CloudTrail and limited by the key policy to the task role).
+   - KMS Sign / GetPublicKey: signs the audit checkpoints (Phase 6).
    - S3 PutObject / ListObjectsV2 / GetObject: the write-once audit checkpoints, in a bucket with Object
      Lock in compliance mode.
    Must not import env.ts (env.ts uses this to unwrap the master key). */
@@ -51,15 +52,32 @@ export async function credentials(): Promise<Creds> {
 
 const region = () => process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'us-west-2';
 
-/* KMS Decrypt of a base64 ciphertext blob; returns the plaintext bytes. */
-export async function kmsDecrypt(ciphertextB64: string, keyId?: string): Promise<Buffer> {
+async function kms(target: string, payload: any) {
   const url = process.env.KMS_ENDPOINT || `https://kms.${region()}.amazonaws.com/`;
-  const body = JSON.stringify({ CiphertextBlob: ciphertextB64, ...(keyId ? { KeyId: keyId } : {}), EncryptionContext: { app: 'tessera', purpose: 'master-key' } });
-  const headers = sign({ method: 'POST', url, headers: { 'content-type': 'application/x-amz-json-1.1', 'x-amz-target': 'TrentService.Decrypt' }, body, region: region(), service: 'kms', creds: await credentials() });
+  const body = JSON.stringify(payload);
+  const headers = sign({ method: 'POST', url, headers: { 'content-type': 'application/x-amz-json-1.1', 'x-amz-target': `TrentService.${target}` }, body, region: region(), service: 'kms', creds: await credentials() });
   const r = await fetch(url, { method: 'POST', headers, body });
   const j: any = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(`KMS Decrypt failed: ${r.status} ${j.__type || ''}`.trim());
+  if (!r.ok) throw new Error(`KMS ${target} failed: ${r.status} ${j.__type || ''}`.trim());
+  return j;
+}
+
+/* KMS Decrypt of a base64 ciphertext blob; returns the plaintext bytes. */
+export async function kmsDecrypt(ciphertextB64: string, keyId?: string): Promise<Buffer> {
+  const j = await kms('Decrypt', { CiphertextBlob: ciphertextB64, ...(keyId ? { KeyId: keyId } : {}), EncryptionContext: { app: 'tessera', purpose: 'master-key' } });
   return Buffer.from(j.Plaintext, 'base64');
+}
+
+/* Phase 6: audit checkpoints are signed by an asymmetric KMS key (ECC P-256). The private half never
+   leaves KMS; anyone holding the public key can verify a checkpoint, with no secret at all. */
+export async function kmsSign(keyId: string, message: Buffer): Promise<{ signature: string; keyId: string }> {
+  const j = await kms('Sign', { KeyId: keyId, Message: message.toString('base64'), MessageType: 'RAW', SigningAlgorithm: 'ECDSA_SHA_256' });
+  return { signature: j.Signature, keyId: j.KeyId };
+}
+export async function kmsPublicKey(keyId: string): Promise<{ der: Buffer; keyId: string }> {
+  const j = await kms('GetPublicKey', { KeyId: keyId });
+  if (j.KeySpec && j.KeySpec !== 'ECC_NIST_P256') throw new Error(`audit signing key must be ECC_NIST_P256, not ${j.KeySpec}`);
+  return { der: Buffer.from(j.PublicKey, 'base64'), keyId: j.KeyId };
 }
 
 /* S3 for the write-once audit checkpoints */

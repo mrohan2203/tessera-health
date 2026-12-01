@@ -29,9 +29,11 @@ const creds: Record<string, { password: string; totpSecret: string; role: string
 for (const u of SEED.users) {
   const password = randomBytes(12).toString('base64url'); const secret = newTotpSecret();
   creds[u.username] = { password, totpSecret: secret, role: u.role, name: u.name };
-  await c.query('insert into app.users (id, username, name, role, dept, unit, title, patient_id, status, password_hash, totp_secret_enc) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+  // Staff contact details for message delivery: reserved example addresses and fictional 555-01xx numbers
+  const staff = u.role !== 'patient', n = SEED.users.indexOf(u);
+  await c.query('insert into app.users (id, username, name, role, dept, unit, title, patient_id, status, password_hash, totp_secret_enc, email, sms) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)',
     // A portal account's name is the patient's name, which is PHI: it lives only in the encrypted patient record
-    [u.id, u.username, u.role === 'patient' ? 'Patient portal account' : u.name, u.role, u.dept ?? null, u.unit ?? null, u.title ?? null, u.patientId ?? null, u.status === 'suspended' ? 'suspended' : 'active', hashPassword(password), sealWithKek(secret)]);
+    [u.id, u.username, u.role === 'patient' ? 'Patient portal account' : u.name, u.role, u.dept ?? null, u.unit ?? null, u.title ?? null, u.patientId ?? null, u.status === 'suspended' ? 'suspended' : 'active', hashPassword(password), sealWithKek(secret), staff ? `${u.username}@bayview.example.org` : null, staff ? `+1415555${String(100 + (n % 100)).padStart(4, '0')}` : null]);
 }
 
 for (const p of SEED.patients) {

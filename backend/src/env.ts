@@ -50,11 +50,20 @@ export const env = {
   // Write-once audit checkpoints: where they go (a directory locally; an S3 bucket with Object Lock in
   // production) and the key that signs them (kept apart from the database).
   WORM_DIR: get('WORM_DIR', new URL('../.worm/', import.meta.url).pathname),
-  AUDIT_SIGNING_KEY_HEX: get('AUDIT_SIGNING_KEY_HEX', ''),
+  AUDIT_SIGNING_KEY_HEX: get('AUDIT_SIGNING_KEY_HEX', ''),     // HMAC key: development, and checking pre-Phase 6 checkpoints
+  // Phase 6: delivering pager, email and SMS. 'log' sends nothing (development default); 'aws' sends
+  // through SES and SNS; 'off' leaves messages queued (production default until a BAA covers messaging).
+  OUTBOX_TRANSPORT: get('OUTBOX_TRANSPORT', PROD ? 'off' : 'log'),
+  OUTBOX_EMAIL_FROM: get('OUTBOX_EMAIL_FROM', ''),          // a verified SES identity, e.g. tessera@notify.example.org
+  OUTBOX_SES_CONFIG_SET: get('OUTBOX_SES_CONFIG_SET', ''),
+  AUDIT_SIGNING_KMS_KEY: get('AUDIT_SIGNING_KMS_KEY', ''),     // asymmetric KMS key (ECC P-256) that signs checkpoints in production
 };
 
+if (!['log', 'aws', 'off'].includes(env.OUTBOX_TRANSPORT)) throw new Error('OUTBOX_TRANSPORT must be log, aws or off');
+if (env.OUTBOX_TRANSPORT === 'aws' && !env.OUTBOX_EMAIL_FROM) throw new Error('OUTBOX_TRANSPORT=aws needs OUTBOX_EMAIL_FROM');
 if (env.PRODUCTION) {
+  if (env.OUTBOX_TRANSPORT === 'log') throw new Error('production cannot use the log transport for messages: set OUTBOX_TRANSPORT to aws or off');
   if (!env.PGSSL) throw new Error('production needs PGSSL=1 (TLS to the database)');
   if (!env.WORM_BUCKET) throw new Error('production needs WORM_BUCKET (write-once audit checkpoints)');
-  if (!env.AUDIT_SIGNING_KEY_HEX) throw new Error('production needs AUDIT_SIGNING_KEY_HEX');
+  if (!env.AUDIT_SIGNING_KMS_KEY) throw new Error('production needs AUDIT_SIGNING_KMS_KEY (an asymmetric KMS key that signs audit checkpoints)');
 }
